@@ -11,6 +11,8 @@
 An opinionated Chameleon Ultra fork with faster MIFARE Classic recovery and
 emulation, a web interface over USB or Bluetooth, and experimental NFC-B/NFC-V support.
 
+> **Fork additions (`Git-on-my-level/ChameleonUnleashed`):** Adds experimental **13.56 MHz PicoPass / HID iCLASS** reader, 2KS dump, emulation, and passive reader-MAC capture (`TAG_TYPE_PICOPASS = 1510`), plus backported **Indala, Farpointe/Pyramid, and Paradox** 125 kHz LF support with a consolidated shared LF PWM buffer (~9 KiB RAM saved). No proprietary keys are embedded. See **[docs/PICOPASS.md](docs/PICOPASS.md)** for details and CLI usage.
+
 None of this would exist without [ChameleonUltra](https://github.com/RfidResearchGroup/ChameleonUltra)
 and the people who built its firmware, hardware, tools and research. They deserve
 the credit for the foundation this fork stands on.
