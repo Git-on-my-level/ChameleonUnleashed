@@ -11,9 +11,9 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'resource/tools'))
-import nordic_update  # noqa: E402
-import project_version  # noqa: E402
-import web_update  # noqa: E402
+import nordic_update
+import project_version
+import web_update
 
 
 def encode_varint(value: int) -> bytes:

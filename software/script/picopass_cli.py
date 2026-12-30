@@ -6,6 +6,7 @@ import struct
 import sys
 import time
 from pathlib import Path
+
 import serial
 
 CMD_CHANGE_MODE = 1001
@@ -58,8 +59,8 @@ def find_port() -> str:
                     st, _ = xfer(ser, 1000, timeout=0.5)
                     if st == 0x68:
                         return port
-            except Exception:
-                continue
+            except (OSError, serial.SerialException, TimeoutError):
+                pass
     raise SystemExit('No Chameleon Ultra serial port found; pass --port explicitly')
 
 
