@@ -145,6 +145,17 @@ For NFC-V, replace `hf 14a` with `hf 15`. Add `--duration 10` for a timed captur
 Frames can be missed; timestamps are RX completion times, not RF delays. Crypto1
 traffic is not decrypted. [Capture options and limits →](REFERENCE.md#passive-sniffers)
 
+## Offline capture sync
+
+Present a cloned MIFARE Classic, NTAG or PicoPass image to a reader, then pull
+its retained captures and recover keys locally:
+
+```sh
+chameleon sync --classic-dict keys.dic -o captures.json
+```
+
+[Capture formats and limits →](REFERENCE.md#offline-capture-sync)
+
 ## Keep going
 
 - [Update firmware](REFERENCE.md#usb-firmware-updates)

@@ -101,6 +101,22 @@ int main(void) {
     picopass_captured_mac_t macs[4];
     assert(picopass_session_get_macs(macs, 4, true) == 1);
     assert(memcmp(macs[0].mac, rmac, 4) == 0);
+    assert(picopass_session_get_macs(macs, 4, false) == 0);
+
+    /* Retained capture ring keeps the last four CHECK exchanges until cleared. */
+    for (unsigned i = 0; i < 5u; i++) {
+        nr[3] = (uint8_t)i;
+        memcpy(cc_nr, cc, 8);
+        memcpy(cc_nr + 8, nr, 4);
+        picopass_do_reader_mac(cc_nr, div_key, rmac);
+        picopass_do_tag_mac(cc_nr, div_key, tmac);
+        f.bytes[0] = 0x05; memcpy(f.bytes + 1, nr, 4); memcpy(f.bytes + 5, rmac, 4); f.byte_count = 9;
+        assert(picopass_session_handle(&f, &r, &sof) && r.len == 4 && memcmp(r.bytes, tmac, 4) == 0);
+    }
+    assert(picopass_session_get_macs(macs, 4, false) == 4);
+    assert(macs[0].nr[3] == 0 && macs[2].nr[3] == 2 && macs[3].nr[3] == 4);
+    assert(picopass_session_get_macs(macs, 4, true) == 4);
+    assert(picopass_session_get_macs(macs, 4, false) == 0);
 
     printf("ALL PICOPASS TESTS PASSED\n");
     return 0;

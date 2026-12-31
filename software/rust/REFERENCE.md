@@ -174,6 +174,31 @@ Generation-specific magic probes still need physical qualification.
 Dictionary files are plain text, one 12-hex-digit key per line. Their extension
 is unrestricted; examples use `.dic`.
 
+## Offline capture sync
+
+The offline clone action on an Ultra arms passive capture on the cloned MIFARE
+Classic, NTAG or PicoPass image. Present the emulated card to a reader, then
+reconnect over USB and recover on the computer:
+
+```sh
+chameleon sync
+chameleon sync --classic-dict keys.dic -o captures.json
+chameleon sync --picopass-bin picopass.bin
+chameleon sync --clear
+```
+
+- `sync` downloads retained Classic authentication taps, Type 2 `PWD_AUTH`
+  passwords and PicoPass reader MACs. It recovers Classic keys with the
+  open-source mfkey32 method and tests `--classic-dict` candidates first.
+- `-o` writes a version 1 JSON report with raw captures and recovered keys.
+  Existing files are never overwritten; keep reports private.
+- Type 2 passwords are plaintext credentials from `PWD_AUTH`. PicoPass MACs use
+  the reader `CHECK` exchange (CSN, CC, NR, MAC) for offline analysis, and
+  `--picopass-bin` writes the 24-byte records expected by Proxmark3/loclass tools.
+- `--clear` clears the device logs only after reading and saving succeed, and
+  leaves capture enabled. Logs use retained RAM and survive deep sleep; a cold
+  battery removal clears them.
+
 ## Classic repair and factory format
 
 ```sh

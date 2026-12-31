@@ -719,3 +719,24 @@ fn firmware_packages_are_validated_and_previewed_without_usb_or_external_tools()
     assert!(invalid.stdout.is_empty());
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn sync_help_and_output_validation_precede_usb() {
+    let output = run(&["sync", "--help"]);
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    for option in ["--classic-dict", "--output", "--picopass-bin", "--clear"] {
+        assert!(help.contains(option));
+    }
+    let output = run(&[
+        "--port",
+        "/chameleon-port-does-not-exist",
+        "sync",
+        "--output",
+        "captures.txt",
+    ]);
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(text.contains("Choose a .json report file"));
+    assert!(!text.contains("No such file"));
+}

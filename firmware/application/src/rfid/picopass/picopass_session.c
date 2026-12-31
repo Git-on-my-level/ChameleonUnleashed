@@ -18,8 +18,24 @@ static picopass_state_e chip_state;
 static uint8_t auth_key; /* 0 = none, 3 = Kd, 4 = Kc */
 static bool using_kc;
 
-static picopass_captured_mac_t captured_macs[PICOPASS_MAX_CAPTURED_MACS];
-static unsigned captured_count;
+/* Retained through deep sleep so passive reader MACs survive until a host
+ * sync. Cold boot fills noinit with 0xFF; treat that as an empty ring. */
+#if defined(__arm__)
+#define PICOPASS_NOINIT __attribute__((section(".noinit_picopass")))
+#else
+#define PICOPASS_NOINIT
+#endif
+static PICOPASS_NOINIT struct {
+    uint32_t count;
+    picopass_captured_mac_t macs[PICOPASS_MAX_CAPTURED_MACS];
+} capture_log;
+
+static unsigned capture_count(void) {
+    if (capture_log.count == 0xFFFFFFFFu) return 0u;
+    return capture_log.count < PICOPASS_MAX_CAPTURED_MACS
+               ? (unsigned)capture_log.count
+               : PICOPASS_MAX_CAPTURED_MACS;
+}
 
 static bool is_all_ff(const uint8_t b[8]) {
     for (unsigned i = 0; i < 8u; i++) {
@@ -79,24 +95,28 @@ void picopass_session_field_lost(void) {
 }
 
 unsigned picopass_session_get_macs(picopass_captured_mac_t *out, unsigned max_count, bool clear) {
-    unsigned n = captured_count < max_count ? captured_count : max_count;
+    unsigned n = capture_count();
+    if (n > max_count) n = max_count;
     if (out && n) {
-        memcpy(out, captured_macs, n * sizeof(picopass_captured_mac_t));
+        memcpy(out, capture_log.macs, n * sizeof(picopass_captured_mac_t));
     }
     if (clear) {
-        captured_count = 0;
+        capture_log.count = 0;
     }
     return n;
 }
 
 static void record_mac(const uint8_t nr[4], const uint8_t rmac[4]) {
-    unsigned idx = captured_count < PICOPASS_MAX_CAPTURED_MACS
-                       ? captured_count++
+    if (capture_log.count == 0xFFFFFFFFu || capture_log.count > PICOPASS_MAX_CAPTURED_MACS) {
+        capture_log.count = 0;
+    }
+    unsigned idx = capture_log.count < PICOPASS_MAX_CAPTURED_MACS
+                       ? capture_log.count++
                        : (PICOPASS_MAX_CAPTURED_MACS - 1u);
-    memcpy(captured_macs[idx].csn, image_mem, 8);
-    memcpy(captured_macs[idx].cc, image_mem + 2u * 8u, 8);
-    memcpy(captured_macs[idx].nr, nr, 4);
-    memcpy(captured_macs[idx].mac, rmac, 4);
+    memcpy(capture_log.macs[idx].csn, image_mem, 8);
+    memcpy(capture_log.macs[idx].cc, image_mem + 2u * 8u, 8);
+    memcpy(capture_log.macs[idx].nr, nr, 4);
+    memcpy(capture_log.macs[idx].mac, rmac, 4);
 }
 
 bool picopass_session_handle(const iso15693_frame_t *frame, nfcv_reply_t *response, bool *sof_only) {

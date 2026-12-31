@@ -15,7 +15,7 @@ Reuses ChameleonUnleashed's software NFC-V PHY (`rc522_raw` I/Q ADC sampling + `
 - **Emulator (`TAG_TYPE_PICOPASS = 1510`, `firmware/application/src/rfid/picopass/`):**
   - Full 2KS (256-byte) slot storage in FDS flash (`DATA_CMD_PICOPASS_GET_IMAGE = 4330`, `DATA_CMD_PICOPASS_SET_IMAGE = 4331`).
   - Handles `ACTALL` (SOF-only), `IDENTIFY`, `SELECT`, `READ`, `READ4`, `READCHECK`, `CHECK`, `PAGESEL`, and `HALT`.
-  - Records reader `CHECK` challenges/MACs in a 4-entry ring buffer (`DATA_CMD_PICOPASS_GET_MACS = 4332`) for offline key-recovery research.
+  - Records reader `CHECK` challenges/MACs in a 4-entry retained-RAM ring buffer (`DATA_CMD_PICOPASS_GET_MACS = 4332`) that survives deep sleep for offline key-recovery research. Reconnect over USB and run `chameleon sync` to export captures.
 
 **Verification status:**
 - **Reader (`scan` / `dump` / auth):** Verified live on physical PicoPass 2KS hardware.
@@ -53,6 +53,8 @@ python3 resource/tools/make_dfu.py firmware/objects/chameleon-unleashed-app.zip
 python3 software/script/picopass_cli.py scan
 python3 software/script/picopass_cli.py dump --keyfile /path/to/keys.dic --save card.bin --slot 1
 python3 software/script/picopass_cli.py macs
+# Reconnect after emulating and pull all offline captures (Classic, NTAG, PicoPass):
+./software/target/release/chameleon sync -o captures.json
 ```
 
 ## License & Attribution

@@ -43,6 +43,9 @@ NRF_LOG_MODULE_REGISTER();
 #include "nfc_st25tb.h"
 #if defined(PROJECT_CHAMELEON_ULTRA)
 #include "nfc_15.h"
+#include "picopass_reader.h"
+#include "picopass/picopass.h"
+#include "data_cmd.h"
 #endif
 #include "syssleep.h"
 #include "tag_emulation.h"
@@ -764,6 +767,38 @@ static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
         return;
     }
 
+    if (type == TAG_TYPE_PICOPASS) {
+        uint8_t scan[33] = {0};
+        uint16_t scan_size = 0;
+        uint16_t scan_status = picopass_reader_command(DATA_CMD_PICOPASS_SCAN, 0, NULL,
+                                                       scan, sizeof(scan), &scan_size);
+        if (scan_status != STATUS_HF_TAG_OK || scan_size != sizeof(scan) ||
+                !tag_emulation_factory_data(slot, TAG_TYPE_PICOPASS)) {
+            NRF_LOG_INFO("No PicoPass tag found");
+            offline_status_error();
+            return;
+        }
+        uint8_t *image = buffer->buffer;
+        memcpy(image, scan + 1, 8);
+        if (scan[0] & 0x02u) memcpy(image + 8, scan + 9, 8);
+        if (scan[0] & 0x04u) memcpy(image + 16, scan + 17, 8);
+        if (scan[0] & 0x08u) memcpy(image + ((scan[0] & 0x10u) ? 16u : 40u), scan + 25, 8);
+        if (!tag_emulation_load_by_buffer(TAG_TYPE_PICOPASS, false)) {
+            offline_status_error();
+            return;
+        }
+        NRF_LOG_INFO("Offline PicoPass CSN copied")
+        char *nick = "cloned";
+        uint8_t nick_buffer[36];
+        nick_buffer[0] = strlen(nick);
+        memcpy(nick_buffer + 1, nick, nick_buffer[0]);
+        fds_slot_record_map_t map_info;
+        get_fds_map_by_slot_sense_type_for_nick(slot, TAG_SENSE_HF, &map_info);
+        fds_write_sync(map_info.id, map_info.key, sizeof(nick_buffer), nick_buffer);
+        offline_status_ok();
+        return;
+    }
+
     uint8_t status = 0;
     nfc_tag_14a_coll_res_entity_t *antres = NULL;
     switch (type) {
@@ -817,6 +852,33 @@ static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
         // copy ats
         antres->ats.length = tag.ats_len;
         memcpy(antres->ats.data, tag.ats, tag.ats_len);
+        // Arm passive reader capture so a later sync can recover keys/passwords.
+        switch (type) {
+            case TAG_TYPE_MIFARE_Mini:
+            case TAG_TYPE_MIFARE_1024:
+            case TAG_TYPE_MIFARE_2048:
+            case TAG_TYPE_MIFARE_4096: {
+                nfc_tag_mf1_information_t *p_info = (nfc_tag_mf1_information_t *)buffer->buffer;
+                p_info->config.detection_enable = true;
+                break;
+            }
+            case TAG_TYPE_NTAG_210:
+            case TAG_TYPE_NTAG_212:
+            case TAG_TYPE_NTAG_213:
+            case TAG_TYPE_NTAG_215:
+            case TAG_TYPE_NTAG_216:
+            case TAG_TYPE_MF0ICU1:
+            case TAG_TYPE_MF0ICU2:
+            case TAG_TYPE_MF0UL11:
+            case TAG_TYPE_MF0UL21: {
+                nfc_tag_mf0_ntag_information_t *p_info =
+                    (nfc_tag_mf0_ntag_information_t *)buffer->buffer;
+                p_info->config.detection_enable = true;
+                break;
+            }
+            default:
+                break;
+        }
         NRF_LOG_INFO("Offline HF uid copied")
 
         char *nick = "cloned";
@@ -852,6 +914,8 @@ static void btn_fn_copy_ic_uid(void) {
 
     btn_fn_copy_lf(slot_now, tag_types.tag_lf);
     btn_fn_copy_hf(slot_now, tag_types.tag_hf);
+    // Persist the copied identity and armed capture flag before the slot changes.
+    tag_emulation_save();
 
     // keep reader mode or exit reader mode.
     if (!is_in_reader_mode) {

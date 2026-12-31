@@ -7,6 +7,8 @@ pub use lf::{LfNotFound, LfTag, LfType, ioprox_fields};
 pub use lf_hid::{HID_FORMATS, hid_payload};
 mod capture;
 pub use capture::{CaptureBatch, CaptureMetrics, FirmwareCaptureMetrics};
+mod captures;
+pub use captures::{ClassicCapture, PicoPassMacCapture, Type2PasswordCapture};
 mod command;
 mod device;
 pub use device::{DeviceIdentity, DeviceSettings};

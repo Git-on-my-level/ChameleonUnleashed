@@ -131,6 +131,7 @@ dependencies = [
  "nfc-native",
  "nu-ansi-term",
  "reedline",
+ "serde",
  "serde_json",
  "shlex",
  "unicode-width",
