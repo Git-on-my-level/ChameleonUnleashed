@@ -43,7 +43,7 @@ NRF_LOG_MODULE_REGISTER();
 #include "nfc_st25tb.h"
 #if defined(PROJECT_CHAMELEON_ULTRA)
 #include "nfc_15.h"
-#include "picopass_reader.h"
+#include "hf_reader.h"
 #include "picopass/picopass.h"
 #include "data_cmd.h"
 #endif
@@ -768,25 +768,27 @@ static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
     }
 
     if (type == TAG_TYPE_PICOPASS) {
-        uint8_t scan[33] = {0};
+        uint8_t scan[HF_READER_OUTPUT_BYTES] = {0};
         uint16_t scan_size = 0;
-        uint16_t scan_status = picopass_reader_command(DATA_CMD_PICOPASS_SCAN, 0, NULL,
-                                                       scan, sizeof(scan), &scan_size);
-        if (scan_status != STATUS_HF_TAG_OK || scan_size != sizeof(scan) ||
-                !tag_emulation_factory_data(slot, TAG_TYPE_PICOPASS)) {
+        uint16_t scan_status = hf_reader_command(DATA_CMD_PICOPASS_SCAN, 0, NULL,
+                                                 scan, sizeof(scan), &scan_size);
+        if (scan_status != STATUS_HF_TAG_OK || scan_size != 33u) {
             NRF_LOG_INFO("No PicoPass tag found");
             offline_status_error();
             return;
         }
-        uint8_t *image = buffer->buffer;
+        uint8_t image[PICOPASS_IMAGE_SIZE];
+        if (!nfc_tag_15_default_image(TAG_TYPE_PICOPASS, image, sizeof(image))) {
+            offline_status_error();
+            return;
+        }
         memcpy(image, scan + 1, 8);
         if (scan[0] & 0x02u) memcpy(image + 8, scan + 9, 8);
         if (scan[0] & 0x04u) memcpy(image + 16, scan + 17, 8);
         if (scan[0] & 0x08u) memcpy(image + ((scan[0] & 0x10u) ? 16u : 40u), scan + 25, 8);
-        if (!tag_emulation_load_by_buffer(TAG_TYPE_PICOPASS, false)) {
-            offline_status_error();
-            return;
-        }
+        memcpy(buffer->buffer, image, sizeof(image));
+        /* update_crc=false loads the buffer but always returns false. */
+        tag_emulation_load_by_buffer(TAG_TYPE_PICOPASS, false);
         NRF_LOG_INFO("Offline PicoPass CSN copied")
         char *nick = "cloned";
         uint8_t nick_buffer[36];

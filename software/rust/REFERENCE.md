@@ -188,16 +188,20 @@ chameleon sync --clear
 ```
 
 - `sync` downloads retained Classic authentication taps, Type 2 `PWD_AUTH`
-  passwords and PicoPass reader MACs. It recovers Classic keys with the
-  open-source mfkey32 method and tests `--classic-dict` candidates first.
-- `-o` writes a version 1 JSON report with raw captures and recovered keys.
-  Existing files are never overwritten; keep reports private.
+  passwords and PicoPass reader MACs. It recovers Classic sector keys with the
+  open-source mfkey32 method, verifies candidates across repeated taps, and
+  tests `--classic-dict` candidates first. Each dictionary file must be UTF-8
+  text up to 1 MiB; up to 32768 unique keys are accepted across all files.
+- `-o` writes a version 1 JSON report with Classic raw taps, recovered Classic
+  keys, unique Type 2 passwords and PicoPass MAC records. Existing files are
+  never overwritten; keep reports private. Files use mode 0600 on Unix; restrict
+  access yourself on Windows.
 - Type 2 passwords are plaintext credentials from `PWD_AUTH`. PicoPass MACs use
   the reader `CHECK` exchange (CSN, CC, NR, MAC) for offline analysis, and
   `--picopass-bin` writes the 24-byte records expected by Proxmark3/loclass tools.
-- `--clear` clears the device logs only after reading and saving succeed, and
-  leaves capture enabled. Logs use retained RAM and survive deep sleep; a cold
-  battery removal clears them.
+- `--clear` clears the device logs only after reading and saving succeed,
+  without changing the active slot's capture setting. Logs use retained RAM and
+  survive deep sleep; a cold battery removal clears them.
 
 ## Classic repair and factory format
 

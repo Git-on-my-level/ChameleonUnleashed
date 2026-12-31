@@ -148,7 +148,8 @@ traffic is not decrypted. [Capture options and limits →](REFERENCE.md#passive-
 ## Offline capture sync
 
 Present a cloned MIFARE Classic, NTAG or PicoPass image to a reader, then pull
-its retained captures and recover keys locally:
+its retained captures: recover Classic keys locally, read Type 2 passwords, and
+export PicoPass reader MACs:
 
 ```sh
 chameleon sync --classic-dict keys.dic -o captures.json

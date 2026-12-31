@@ -728,12 +728,21 @@ fn sync_help_and_output_validation_precede_usb() {
     for option in ["--classic-dict", "--output", "--picopass-bin", "--clear"] {
         assert!(help.contains(option));
     }
+    let bad_output = std::env::temp_dir().join(format!(
+        "chameleon-sync-test-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let bad_output = bad_output.with_extension("txt");
     let output = run(&[
         "--port",
         "/chameleon-port-does-not-exist",
         "sync",
         "--output",
-        "captures.txt",
+        bad_output.to_str().unwrap(),
     ]);
     let text = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());

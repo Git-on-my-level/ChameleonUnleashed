@@ -216,13 +216,16 @@ pub fn reader_has_key(tap: AuthTap, key: &[u8; 6]) -> bool {
     (tap.ar_enc ^ ks2) == prng_successor(tap.nt, 64)
 }
 
-/// Recovers the 48-bit key from two taps with different card nonces.
-pub fn recover_key(first: AuthTap, second: AuthTap) -> Option<[u8; 6]> {
+/// Returns every candidate key consistent with two taps with different card
+/// nonces. Callers should verify candidates against additional taps when
+/// available because a mismatched pair has a ~2^-16 false-positive rate.
+pub fn recover_candidates(first: AuthTap, second: AuthTap) -> Vec<[u8; 6]> {
     if first.nt == second.nt {
-        return None;
+        return Vec::new();
     }
     let ks2_first = first.ar_enc ^ prng_successor(first.nt, 64);
     let ks2_second = second.ar_enc ^ prng_successor(second.nt, 64);
+    let mut keys = Vec::new();
     for mut state in lfsr_recovery32(ks2_first, 0) {
         state.rollback_word(0, false);
         state.rollback_word(first.nr_enc, true);
@@ -231,11 +234,11 @@ pub fn recover_key(first: AuthTap, second: AuthTap) -> Option<[u8; 6]> {
         let mut test = state;
         let _ = test.clock_word(second.uid ^ second.nt, false);
         let _ = test.clock_word(second.nr_enc, true);
-        if test.clock_word(0, false) == ks2_second {
-            return Some(key);
+        if test.clock_word(0, false) == ks2_second && !keys.contains(&key) {
+            keys.push(key);
         }
     }
-    None
+    keys
 }
 
 #[cfg(test)]
@@ -265,14 +268,14 @@ mod tests {
         let second = synthetic_tap(&key, uid, 0x9ABC_DEF0, 0x5566_7788);
         assert!(reader_has_key(first, &key));
         assert!(reader_has_key(second, &key));
-        assert_eq!(recover_key(first, second), Some(key));
+        assert_eq!(recover_candidates(first, second), vec![key]);
     }
 
     #[test]
     fn rejects_repeated_nonce_and_wrong_key() {
         let key = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
         let tap = synthetic_tap(&key, 0x1122_3344, 0x5566_7788, 0x99AA_BBCC);
-        assert_eq!(recover_key(tap, tap), None);
+        assert!(recover_candidates(tap, tap).is_empty());
         assert!(!reader_has_key(tap, &[0; 6]));
     }
 }

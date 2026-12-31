@@ -60,10 +60,11 @@ int nfc_tag_15_save(tag_specific_type_t type, tag_data_buffer_t *buffer) {
     return NFCV_IMAGE_SIZE(blocks);
 }
 
-bool nfc_tag_15_factory(uint8_t slot, tag_specific_type_t type) {
+bool nfc_tag_15_default_image(tag_specific_type_t type, uint8_t *image, size_t capacity) {
+    if (!image) return false;
     if (type == TAG_TYPE_PICOPASS) {
-        uint8_t image[PICOPASS_IMAGE_SIZE];
-        memset(image, 0xFF, sizeof(image));
+        if (capacity < PICOPASS_IMAGE_SIZE) return false;
+        memset(image, 0xFF, PICOPASS_IMAGE_SIZE);
         static const uint8_t default_csn[8]  = {0x03, 0x1F, 0xEC, 0x8A, 0xF7, 0xFF, 0x12, 0xE0};
         static const uint8_t default_conf[8] = {0x12, 0xFF, 0xFF, 0xFF, 0x7F, 0x1F, 0xFF, 0x3C};
         static const uint8_t default_cc[8]   = {0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -71,22 +72,29 @@ bool nfc_tag_15_factory(uint8_t slot, tag_specific_type_t type) {
         memcpy(image + 1 * 8, default_conf, 8);
         memcpy(image + 2 * 8, default_cc, 8);
         /* Blocks 3/4 (Kd/Kc) default to 0xFF..FF until loaded by the user. */
-        fds_slot_record_map_t map;
-        get_fds_map_by_slot_sense_type_for_dump(slot, TAG_SENSE_HF, &map);
-        return fds_write_sync(map.id, map.key, sizeof(image), image);
+        return true;
     }
     unsigned blocks = image_blocks(type);
-    if (!blocks) return false;
-    uint8_t image[NFCV_IMAGE_MAX_SIZE] = {0xe0, 4, 3, 0, 3, 4, 5, 6};
+    if (!blocks || capacity < NFCV_IMAGE_SIZE(blocks)) return false;
+    memset(image, 0, NFCV_IMAGE_SIZE(blocks));
+    static const uint8_t default_image[8] = {0xe0, 4, 3, 0, 3, 4, 5, 6};
+    memcpy(image, default_image, sizeof(default_image));
     if (type == TAG_TYPE_SLIX) {
         image[2] = 1;
         image[3] = 0x10;
     }
     image[10] = 0x03;
     image[11] = 16;
+    return true;
+}
+
+bool nfc_tag_15_factory(uint8_t slot, tag_specific_type_t type) {
+    uint8_t image[NFCV_IMAGE_MAX_SIZE];
+    if (!nfc_tag_15_default_image(type, image, sizeof(image))) return false;
+    unsigned length = type == TAG_TYPE_PICOPASS ? PICOPASS_IMAGE_SIZE : NFCV_IMAGE_SIZE(image_blocks(type));
     fds_slot_record_map_t map;
     get_fds_map_by_slot_sense_type_for_dump(slot, TAG_SENSE_HF, &map);
-    return fds_write_sync(map.id, map.key, NFCV_IMAGE_SIZE(blocks), image);
+    return fds_write_sync(map.id, map.key, length, image);
 }
 
 void nfc_tag_15_sense_switch(bool enable) {

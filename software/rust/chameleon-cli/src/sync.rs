@@ -1,9 +1,11 @@
 //! Pull passive emulator captures and recover keys locally.
 use crate::{
-    mfkey::{AuthTap, reader_has_key, recover_key},
+    mfkey::{AuthTap, reader_has_key, recover_candidates},
     ui,
 };
-use chameleon_client::{ClassicCapture, Client, PicoPassMacCapture, Result, Type2PasswordCapture};
+use chameleon_client::{
+    ClassicCapture, Client, PicoPassMacCapture, RequestCancelled, Result, Type2PasswordCapture,
+};
 use clap::Args;
 use nfc_native::dictionary;
 use serde::Serialize;
@@ -12,8 +14,14 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
+
+const MAX_DICTIONARY_KEYS: usize = 32_768;
+const MAX_RECOVERY_PAIRS: usize = 2048;
 
 #[derive(Args)]
 pub struct Options {
@@ -45,7 +53,7 @@ struct ClassicCaptureJson {
 #[derive(Serialize)]
 struct ClassicKeyJson {
     uid: String,
-    block: u8,
+    sector: u8,
     key_b: bool,
     keys: Vec<String>,
 }
@@ -69,9 +77,11 @@ struct Report {
 
 struct ClassicResult {
     uid: [u8; 4],
-    block: u8,
+    sector: u8,
     key_b: bool,
     keys: Vec<[u8; 6]>,
+    unresolved: usize,
+    truncated: bool,
 }
 
 fn hex_upper(bytes: &[u8]) -> String {
@@ -80,6 +90,22 @@ fn hex_upper(bytes: &[u8]) -> String {
 
 fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn sector_of(block: u8) -> u8 {
+    if block < 128 {
+        block / 4
+    } else {
+        32 + (block - 128) / 16
+    }
+}
+
+fn required_votes(total: usize) -> usize {
+    if total >= 3 {
+        (total - 1).max(3)
+    } else {
+        total
+    }
 }
 
 fn load_dictionaries(paths: &[PathBuf]) -> Result<Vec<[u8; 6]>> {
@@ -93,69 +119,128 @@ fn load_dictionaries(paths: &[PathBuf]) -> Result<Vec<[u8; 6]>> {
         if text.len() > 1024 * 1024 {
             return Err(format!("Dictionary {} exceeds 1 MiB", path.display()).into());
         }
-        for key in dictionary::parse(&text, &path.display().to_string())? {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        for key in dictionary::parse(text, &path.display().to_string())? {
             if seen.insert(key) {
                 keys.push(key);
+                if keys.len() > MAX_DICTIONARY_KEYS {
+                    return Err(format!(
+                        "Dictionary keys exceed the {MAX_DICTIONARY_KEYS} key limit"
+                    )
+                    .into());
+                }
             }
         }
     }
     Ok(keys)
 }
 
-fn recover_classic(captures: &[ClassicCapture], dictionary: &[[u8; 6]]) -> Vec<ClassicResult> {
+fn recover_classic(
+    captures: &[ClassicCapture],
+    dictionary: &[[u8; 6]],
+    cancelled: &AtomicBool,
+) -> Result<Vec<ClassicResult>> {
     let mut groups: BTreeMap<([u8; 4], u8, bool), Vec<AuthTap>> = BTreeMap::new();
     for capture in captures {
         let tap = AuthTap::from_bytes(capture.uid, capture.nt, capture.nr, capture.ar);
         let taps = groups
-            .entry((capture.uid, capture.block, capture.key_b))
+            .entry((capture.uid, sector_of(capture.block), capture.key_b))
             .or_default();
         if !taps.contains(&tap) {
             taps.push(tap);
         }
     }
     let mut results = Vec::new();
-    for ((uid, block, key_b), taps) in groups {
-        let mut keys = Vec::new();
+    for ((uid, sector, key_b), taps) in groups {
+        let required = required_votes(taps.len());
+        let mut keys: Vec<[u8; 6]> = Vec::new();
+        let mut covered = vec![false; taps.len()];
+
         for key in dictionary {
-            if taps.iter().any(|tap| reader_has_key(*tap, key)) && !keys.contains(key) {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(RequestCancelled.into());
+            }
+            if keys.contains(key) {
+                continue;
+            }
+            let hits: Vec<usize> = taps
+                .iter()
+                .enumerate()
+                .filter(|(_, tap)| reader_has_key(**tap, key))
+                .map(|(index, _)| index)
+                .collect();
+            if hits.len() >= required && !hits.is_empty() {
                 keys.push(*key);
+                for index in hits {
+                    covered[index] = true;
+                }
             }
         }
-        if keys.is_empty() {
-            let mut pairs = 0usize;
-            'search: for i in 1..taps.len() {
-                for j in 0..i {
+
+        let mut pairs = 0usize;
+        let mut truncated = false;
+        if covered.iter().any(|covered| !covered) {
+            'search: for i in 0..taps.len() {
+                for j in (i + 1)..taps.len() {
+                    if covered[i] && covered[j] {
+                        continue;
+                    }
                     if taps[i].nt == taps[j].nt {
                         continue;
                     }
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(RequestCancelled.into());
+                    }
                     pairs += 1;
-                    if pairs > 1024 {
+                    if pairs > MAX_RECOVERY_PAIRS {
+                        truncated = true;
                         break 'search;
                     }
-                    if let Some(key) = recover_key(taps[j], taps[i]) {
-                        if !keys.contains(&key) {
-                            keys.push(key);
+                    for key in recover_candidates(taps[i], taps[j]) {
+                        if keys.contains(&key) {
+                            continue;
                         }
+                        let hits: Vec<usize> = taps
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, tap)| reader_has_key(**tap, &key))
+                            .map(|(index, _)| index)
+                            .collect();
+                        if hits.len() >= required {
+                            keys.push(key);
+                            for index in hits {
+                                covered[index] = true;
+                            }
+                        }
+                    }
+                    if !covered.iter().any(|covered| !covered) {
                         break 'search;
                     }
                 }
             }
         }
+        let unresolved = covered.iter().filter(|covered| !**covered).count();
         results.push(ClassicResult {
             uid,
-            block,
+            sector,
             key_b,
             keys,
+            unresolved,
+            truncated,
         });
     }
-    results
+    Ok(results)
 }
 
 fn check_output(output: &Path) -> Result<()> {
     if output.try_exists()? {
         return Err("Capture report already exists; choose a new file".into());
     }
-    if output.extension().is_none_or(|ext| ext != "json") {
+    if output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_none_or(|ext| !ext.eq_ignore_ascii_case("json"))
+    {
         return Err("Choose a .json report file".into());
     }
     Ok(())
@@ -165,26 +250,36 @@ fn check_binary_output(output: &Path) -> Result<()> {
     if output.try_exists()? {
         return Err("PicoPass capture file already exists; choose a new file".into());
     }
-    if output.extension().is_none_or(|ext| ext != "bin") {
+    if output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_none_or(|ext| !ext.eq_ignore_ascii_case("bin"))
+    {
         return Err("Choose a .bin PicoPass capture file".into());
     }
     Ok(())
 }
 
 fn write_picopass_bin(path: &Path, captures: &[PicoPassMacCapture]) -> Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
-    for capture in captures {
-        file.write_all(&capture.csn)?;
-        file.write_all(&capture.cc)?;
-        file.write_all(&capture.nr)?;
-        file.write_all(&capture.mac)?;
+    let result = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(path)?;
+        for capture in captures {
+            file.write_all(&capture.csn)?;
+            file.write_all(&capture.cc)?;
+            file.write_all(&capture.nr)?;
+            file.write_all(&capture.mac)?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(path);
     }
-    file.sync_all()?;
-    Ok(())
+    result
 }
 
 fn report(
@@ -211,7 +306,7 @@ fn report(
             .iter()
             .map(|result| ClassicKeyJson {
                 uid: hex_lower(&result.uid),
-                block: result.block,
+                sector: result.sector,
                 key_b: result.key_b,
                 keys: result.keys.iter().map(|key| hex_lower(key)).collect(),
             })
@@ -238,15 +333,21 @@ fn report(
 }
 
 fn write_report(path: &Path, report: &Report) -> Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
-    serde_json::to_writer_pretty(&mut file, report)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    Ok(())
+    let result = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(path)?;
+        serde_json::to_writer_pretty(&mut file, report)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
 }
 
 pub fn run(options: Options, port: Option<&str>, cancelled: Arc<AtomicBool>) -> Result<()> {
@@ -257,11 +358,12 @@ pub fn run(options: Options, port: Option<&str>, cancelled: Arc<AtomicBool>) -> 
         check_binary_output(output)?;
     }
     let dictionary = load_dictionaries(&options.dictionaries)?;
+    let stop = cancelled.clone();
     let mut client = Client::connect(port, cancelled)?;
     let classic = client.classic_detection_logs()?;
     let type2 = client.type2_detection_logs()?;
     let picopass = client.picopass_macs(false)?;
-    let keys = recover_classic(&classic, &dictionary);
+    let keys = recover_classic(&classic, &dictionary, &stop)?;
     let report = report(&classic, &keys, &type2, &picopass);
 
     ui::line(
@@ -274,9 +376,9 @@ pub fn run(options: Options, port: Option<&str>, cancelled: Arc<AtomicBool>) -> 
     );
     for result in &keys {
         let label = format!(
-            "Classic {} block {:02} Key {}",
+            "Classic {} sector {:02} Key {}",
             hex_upper(&result.uid),
-            result.block,
+            result.sector,
             if result.key_b { 'B' } else { 'A' }
         );
         if result.keys.is_empty() {
@@ -290,6 +392,17 @@ pub fn run(options: Options, port: Option<&str>, cancelled: Arc<AtomicBool>) -> 
                     .map(|key| hex_upper(key))
                     .collect::<Vec<_>>(),
             );
+        }
+        if result.unresolved > 0 {
+            ui::warning(format!(
+                "{label}: {} tap(s) not explained by recovered keys",
+                result.unresolved
+            ));
+        }
+        if result.truncated {
+            ui::warning(format!(
+                "{label}: stopped after {MAX_RECOVERY_PAIRS} unmatched candidate pairs"
+            ));
         }
     }
     for password in &report.type2_passwords {
@@ -307,6 +420,9 @@ pub fn run(options: Options, port: Option<&str>, cancelled: Arc<AtomicBool>) -> 
             )],
         );
     }
+    if stop.load(Ordering::Relaxed) {
+        return Err(RequestCancelled.into());
+    }
     if let Some(output) = &options.output {
         write_report(output, &report)?;
         ui::result(
@@ -322,6 +438,9 @@ pub fn run(options: Options, port: Option<&str>, cancelled: Arc<AtomicBool>) -> 
         );
     }
     if options.clear {
+        if stop.load(Ordering::Relaxed) {
+            return Err(RequestCancelled.into());
+        }
         client.clear_classic_detection_log()?;
         client.clear_type2_detection_log()?;
         let _ = client.picopass_macs(true)?;
@@ -365,6 +484,10 @@ mod tests {
         capture(uid, 7, false, nt, nr, ar_u32.to_be_bytes())
     }
 
+    fn stop() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
     #[test]
     fn recovers_classic_key_and_dictionary_hit_from_grouped_taps() {
         let key = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
@@ -373,19 +496,48 @@ mod tests {
             synthetic_capture(&key, uid, [0x12, 0x34, 0x56, 0x78], [1, 2, 3, 4]),
             synthetic_capture(&key, uid, [0x9A, 0xBC, 0xDE, 0xF0], [5, 6, 7, 8]),
         ];
-        let recovered = recover_classic(&captures, &[]);
+        let recovered = recover_classic(&captures, &[], &stop()).unwrap();
         assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].block, 7);
+        assert_eq!(recovered[0].sector, 1);
         assert_eq!(recovered[0].keys, vec![key]);
 
         let other = [0x11; 6];
         let single = vec![captures[0]];
-        let hits = recover_classic(&single, &[other]);
+        let hits = recover_classic(&single, &[other], &stop()).unwrap();
         assert!(hits[0].keys.is_empty());
-        let hits = recover_classic(&single, &[other, key]);
+        let hits = recover_classic(&single, &[other, key], &stop()).unwrap();
         assert_eq!(hits[0].keys, vec![key]);
-        let hits = recover_classic(&captures, &[other, key]);
+        let hits = recover_classic(&captures, &[other, key], &stop()).unwrap();
         assert_eq!(hits[0].keys, vec![key]);
+    }
+
+    #[test]
+    fn groups_blocks_of_the_same_sector_together() {
+        let key = [0x22; 6];
+        let uid = [1, 2, 3, 4];
+        let mut first = synthetic_capture(&key, uid, [0x11, 0x22, 0x33, 0x44], [1, 2, 3, 4]);
+        let mut second = synthetic_capture(&key, uid, [0x55, 0x66, 0x77, 0x88], [5, 6, 7, 8]);
+        first.block = 4;
+        second.block = 7;
+        let recovered = recover_classic(&[first, second], &[], &stop()).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].sector, 1);
+        assert_eq!(recovered[0].keys, vec![key]);
+        assert_eq!(sector_of(127), 31);
+        assert_eq!(sector_of(128), 32);
+        assert_eq!(sector_of(255), 39);
+    }
+
+    #[test]
+    fn cancellation_stops_recovery() {
+        let key = [0x33; 6];
+        let uid = [4, 3, 2, 1];
+        let captures = vec![
+            synthetic_capture(&key, uid, [1, 2, 3, 4], [5, 6, 7, 8]),
+            synthetic_capture(&key, uid, [9, 10, 11, 12], [13, 14, 15, 16]),
+        ];
+        let cancelled = AtomicBool::new(true);
+        assert!(recover_classic(&captures, &[[0; 6]], &cancelled).is_err());
     }
 
     #[test]
@@ -396,7 +548,7 @@ mod tests {
             synthetic_capture(&key, uid, [1, 2, 3, 4], [5, 6, 7, 8]),
             synthetic_capture(&key, uid, [9, 10, 11, 12], [13, 14, 15, 16]),
         ];
-        let keys = recover_classic(&classic, &[]);
+        let keys = recover_classic(&classic, &[], &stop()).unwrap();
         let type2 = vec![
             Type2PasswordCapture {
                 password: [0xAA, 0xBB, 0xCC, 0xDD],
@@ -415,6 +567,7 @@ mod tests {
         assert_eq!(report.version, 1);
         assert_eq!(report.classic_captures[0].uid, "01020304");
         assert_eq!(report.classic_keys[0].keys, vec!["111111111111"]);
+        assert_eq!(report.classic_keys[0].sector, 1);
         assert_eq!(report.type2_passwords, vec!["aabbccdd"]);
         assert_eq!(report.picopass_macs[0].mac, "04040404");
         let json = serde_json::to_string(&report).unwrap();
@@ -433,7 +586,7 @@ mod tests {
                 .as_nanos()
         ));
         assert!(check_output(&path).is_err());
-        let json = path.with_extension("json");
+        let json = path.with_extension("JSON");
         assert!(check_output(&json).is_ok());
         let report = Report {
             version: 1,

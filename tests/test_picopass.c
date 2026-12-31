@@ -114,7 +114,7 @@ int main(void) {
         assert(picopass_session_handle(&f, &r, &sof) && r.len == 4 && memcmp(r.bytes, tmac, 4) == 0);
     }
     assert(picopass_session_get_macs(macs, 4, false) == 4);
-    assert(macs[0].nr[3] == 0 && macs[2].nr[3] == 2 && macs[3].nr[3] == 4);
+    assert(macs[0].nr[3] == 1 && macs[1].nr[3] == 2 && macs[2].nr[3] == 3 && macs[3].nr[3] == 4);
     assert(picopass_session_get_macs(macs, 4, true) == 4);
     assert(picopass_session_get_macs(macs, 4, false) == 0);
 

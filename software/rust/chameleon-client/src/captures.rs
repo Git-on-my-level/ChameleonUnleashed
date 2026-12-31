@@ -75,7 +75,7 @@ fn decode_type2(data: &[u8]) -> Result<Vec<Type2PasswordCapture>> {
 
 fn decode_picopass(data: &[u8]) -> Result<Vec<PicoPassMacCapture>> {
     let count = *data.first().ok_or("Invalid PicoPass MAC reply")? as usize;
-    if count > 255 || data.len() != 1 + count * PICOPASS_RECORD {
+    if data.len() != 1 + count * PICOPASS_RECORD {
         return Err("Invalid PicoPass MAC reply".into());
     }
     Ok(data[1..]
@@ -111,6 +111,9 @@ impl Client {
         while index < count {
             let data = self.command(GET_CLASSIC_DETECTION_LOG, &index.to_be_bytes(), TIMEOUT)?;
             let chunk = decode_classic(&data)?;
+            if chunk.len() as u32 > count - index {
+                return Err("Classic detection log exceeds reported count".into());
+            }
             index = index
                 .checked_add(chunk.len() as u32)
                 .ok_or("Classic detection log index overflow")?;
@@ -122,10 +125,9 @@ impl Client {
         Ok(logs)
     }
 
-    /// Clear the retained Classic log without disabling future capture.
+    /// Clear the retained Classic log without changing the active slot config.
     pub fn clear_classic_detection_log(&mut self) -> Result<()> {
-        let enabled = self.classic_detection_enabled()?;
-        self.command(SET_CLASSIC_DETECTION, &[u8::from(enabled)], TIMEOUT)?;
+        self.command(CLEAR_CLASSIC_DETECTION_LOG, &[], TIMEOUT)?;
         Ok(())
     }
 
@@ -150,6 +152,9 @@ impl Client {
         while index < count {
             let data = self.command(GET_TYPE2_DETECTION_LOG, &index.to_be_bytes(), TIMEOUT)?;
             let chunk = decode_type2(&data)?;
+            if chunk.len() as u32 > count - index {
+                return Err("Type 2 detection log exceeds reported count".into());
+            }
             index = index
                 .checked_add(chunk.len() as u32)
                 .ok_or("Type 2 detection log index overflow")?;
@@ -161,10 +166,9 @@ impl Client {
         Ok(logs)
     }
 
-    /// Clear the retained Type 2 password log without disabling capture.
+    /// Clear the retained Type 2 password log without changing the slot config.
     pub fn clear_type2_detection_log(&mut self) -> Result<()> {
-        let enabled = self.type2_detection_enabled()?;
-        self.command(SET_TYPE2_DETECTION, &[u8::from(enabled)], TIMEOUT)?;
+        self.command(CLEAR_TYPE2_DETECTION_LOG, &[], TIMEOUT)?;
         Ok(())
     }
 
@@ -249,10 +253,8 @@ mod tests {
                 vec![0xAA, 0xBB, 0xCC, 0xDD],
             ),
             (GET_PICOPASS_MACS, vec![], 0, macs),
-            (GET_CLASSIC_DETECTION_ENABLE, vec![], 0, vec![1]),
-            (SET_CLASSIC_DETECTION, vec![1], 0, vec![]),
-            (GET_TYPE2_DETECTION_ENABLE, vec![], 0, vec![0]),
-            (SET_TYPE2_DETECTION, vec![0], 0, vec![]),
+            (CLEAR_CLASSIC_DETECTION_LOG, vec![], 0, vec![]),
+            (CLEAR_TYPE2_DETECTION_LOG, vec![], 0, vec![]),
             (GET_PICOPASS_MACS, vec![1], 0, vec![0]),
         ]);
         let logs = client.classic_detection_logs().unwrap();
