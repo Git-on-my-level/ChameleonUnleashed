@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.3.0 — 2026-12-31
+
+- Add experimental PicoPass / HID iCLASS read, dump and 2KS emulation support, plus Indala, Pyramid and Paradox LF backports.
+- Add the offline slot library: `slot backup` / `slot restore`, eight-slot rotation with `--map`, checked uploads, and append-only hardware cloning with overwrite protection and recovery safeguards.
+- Add offline capture sync: clone arms passive Classic/NTAG/PicoPass capture, retained PicoPass reader MACs survive deep sleep, and `chameleon sync` recovers Classic keys locally with mfkey32, checks Classic dictionaries, exports a private JSON report and Proxmark3/loclass-compatible PicoPass records, and clears logs only through clear-only firmware commands.
+- Add clear-only Classic and Type 2 detection-log commands (`4045` / `4046`) and harden factory initialization, persistence and clear recovery paths.
+
 ## v2.2.0 — 2026-11-16
 
 - Read Tonies and prepare captures for emulation in the web app.
