@@ -6,6 +6,7 @@
 void nfc_tag_15_prepare_load(void);
 int nfc_tag_15_load(tag_specific_type_t type, tag_data_buffer_t *buffer);
 int nfc_tag_15_save(tag_specific_type_t type, tag_data_buffer_t *buffer);
+bool nfc_tag_15_default_image(tag_specific_type_t type, uint8_t *image, size_t capacity);
 bool nfc_tag_15_factory(uint8_t slot, tag_specific_type_t type);
 void nfc_tag_15_sense_switch(bool enable);
 void nfc_tag_15_poll(void);

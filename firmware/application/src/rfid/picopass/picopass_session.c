@@ -18,8 +18,30 @@ static picopass_state_e chip_state;
 static uint8_t auth_key; /* 0 = none, 3 = Kd, 4 = Kc */
 static bool using_kc;
 
-static picopass_captured_mac_t captured_macs[PICOPASS_MAX_CAPTURED_MACS];
-static unsigned captured_count;
+/* Retained through deep sleep so passive reader MACs survive until a host
+ * sync. Cold boot fills noinit with 0xFF; treat that as an empty ring. */
+#if defined(__arm__)
+#define PICOPASS_NOINIT __attribute__((section(".noinit_picopass")))
+#else
+#define PICOPASS_NOINIT
+#endif
+#define PICOPASS_CAPTURE_MAGIC 0x50434150u
+static PICOPASS_NOINIT struct {
+    uint32_t magic;
+    uint32_t count;
+    uint32_t next;
+    picopass_captured_mac_t macs[PICOPASS_MAX_CAPTURED_MACS];
+} capture_log;
+
+static bool capture_log_valid(void) {
+    return capture_log.magic == PICOPASS_CAPTURE_MAGIC &&
+           capture_log.count <= PICOPASS_MAX_CAPTURED_MACS &&
+           capture_log.next < PICOPASS_MAX_CAPTURED_MACS;
+}
+
+static unsigned capture_count(void) {
+    return capture_log_valid() ? (unsigned)capture_log.count : 0u;
+}
 
 static bool is_all_ff(const uint8_t b[8]) {
     for (unsigned i = 0; i < 8u; i++) {
@@ -79,24 +101,37 @@ void picopass_session_field_lost(void) {
 }
 
 unsigned picopass_session_get_macs(picopass_captured_mac_t *out, unsigned max_count, bool clear) {
-    unsigned n = captured_count < max_count ? captured_count : max_count;
+    unsigned n = capture_count();
     if (out && n) {
-        memcpy(out, captured_macs, n * sizeof(picopass_captured_mac_t));
+        unsigned start = capture_log.count < PICOPASS_MAX_CAPTURED_MACS ? 0u : capture_log.next;
+        for (unsigned i = 0; i < n && i < max_count; i++) {
+            unsigned idx = (start + i) % PICOPASS_MAX_CAPTURED_MACS;
+            out[i] = capture_log.macs[idx];
+        }
     }
     if (clear) {
-        captured_count = 0;
+        capture_log.magic = PICOPASS_CAPTURE_MAGIC;
+        capture_log.count = 0;
+        capture_log.next = 0;
     }
-    return n;
+    return n < max_count ? n : max_count;
 }
 
 static void record_mac(const uint8_t nr[4], const uint8_t rmac[4]) {
-    unsigned idx = captured_count < PICOPASS_MAX_CAPTURED_MACS
-                       ? captured_count++
-                       : (PICOPASS_MAX_CAPTURED_MACS - 1u);
-    memcpy(captured_macs[idx].csn, image_mem, 8);
-    memcpy(captured_macs[idx].cc, image_mem + 2u * 8u, 8);
-    memcpy(captured_macs[idx].nr, nr, 4);
-    memcpy(captured_macs[idx].mac, rmac, 4);
+    if (!capture_log_valid()) {
+        capture_log.magic = PICOPASS_CAPTURE_MAGIC;
+        capture_log.count = 0;
+        capture_log.next = 0;
+    }
+    unsigned idx = capture_log.next;
+    picopass_captured_mac_t record;
+    memcpy(record.csn, image_mem, 8);
+    memcpy(record.cc, image_mem + 2u * 8u, 8);
+    memcpy(record.nr, nr, 4);
+    memcpy(record.mac, rmac, 4);
+    capture_log.macs[idx] = record;
+    capture_log.next = (idx + 1u) % PICOPASS_MAX_CAPTURED_MACS;
+    if (capture_log.count < PICOPASS_MAX_CAPTURED_MACS) capture_log.count++;
 }
 
 bool picopass_session_handle(const iso15693_frame_t *frame, nfcv_reply_t *response, bool *sof_only) {

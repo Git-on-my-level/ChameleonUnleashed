@@ -755,3 +755,33 @@ fn slot_backup_rejects_existing_output_and_corrupt_unmapped_images_before_usb() 
     assert!(String::from_utf8_lossy(&existing.stderr).contains("already exists"));
     assert!(String::from_utf8_lossy(&corrupt.stderr).contains("Backup slot 8"));
 }
+
+#[test]
+fn sync_help_and_output_validation_precede_usb() {
+    let output = run(&["sync", "--help"]);
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    for option in ["--classic-dict", "--output", "--picopass-bin", "--clear"] {
+        assert!(help.contains(option));
+    }
+    let bad_output = std::env::temp_dir().join(format!(
+        "chameleon-sync-test-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let bad_output = bad_output.with_extension("txt");
+    let output = run(&[
+        "--port",
+        "/chameleon-port-does-not-exist",
+        "sync",
+        "--output",
+        bad_output.to_str().unwrap(),
+    ]);
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(text.contains("Choose a .json report file"));
+    assert!(!text.contains("No such file"));
+}

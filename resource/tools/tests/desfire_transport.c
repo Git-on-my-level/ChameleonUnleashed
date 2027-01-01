@@ -81,14 +81,9 @@ static tag_data_buffer_t *get_buffer_by_tag_type(tag_specific_type_t type) {
     return &slot_buffer;
 }
 
-static void get_fds_map_by_slot_sense_type_for_dump(unsigned index, unsigned sense, fds_slot_record_map_t *map) {
-    assert(index == 3 && sense == TAG_SENSE_HF);
-    map->id = 4;
-    map->key = 5;
-}
-
-static bool fds_write_sync(unsigned id, unsigned key, unsigned length, const uint8_t *data) {
-    assert(id == 4 && key == 5 && length == 24 && data[0] == 7);
+static bool tag_emulation_store_factory(unsigned slot, unsigned sense, unsigned length, const void *bytes) {
+    const uint8_t *data = bytes;
+    assert(slot == 3 && sense == TAG_SENSE_HF && length == 24 && data[0] == 7);
     assert(!memcmp(data + 12, "DFU1", 4));
     memcpy(factory_image, data, length);
     factory_writes++;

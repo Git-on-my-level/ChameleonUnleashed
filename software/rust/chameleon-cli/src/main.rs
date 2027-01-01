@@ -6,6 +6,7 @@ mod hf;
 mod keys;
 mod lf;
 mod maintenance;
+mod mfkey;
 mod progress;
 mod raw;
 mod recover;
@@ -16,6 +17,7 @@ mod slot;
 mod slot_file;
 mod sniff;
 mod st25tb;
+mod sync;
 mod type2;
 mod ui;
 mod uid;
@@ -61,6 +63,8 @@ enum Command {
         #[command(subcommand)]
         command: Hf,
     },
+    /// Pull passive emulator captures and recover Classic keys on this computer.
+    Sync(sync::Options),
     /// Reboot the selected Ultra into its USB DFU bootloader.
     Dfu,
     /// Flash an existing Nordic DFU ZIP directly over USB.
@@ -270,6 +274,7 @@ fn run(
     last_lf: &mut Option<chameleon_client::LfTag>,
 ) -> Result<()> {
     match command {
+        Command::Sync(options) => return sync::run(options, port, cancelled),
         Command::Dfu => return firmware::enter(port, cancelled),
         Command::Flash(options) => {
             return firmware::flash(options, port, cancelled, prompt_allowed);

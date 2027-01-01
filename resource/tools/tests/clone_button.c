@@ -20,6 +20,25 @@
 #define scan_jablotron(data) STATUS_LF_TAG_NO_FOUND
 #define light_up_by_slot() ((void)0)
 
+#define HF_READER_OUTPUT_BYTES 408
+#define DATA_CMD_PICOPASS_SCAN 2320
+#define PICOPASS_IMAGE_SIZE 256
+static uint16_t hf_reader_command(uint16_t command, uint16_t length, const uint8_t *data,
+                                  uint8_t *output, size_t capacity, uint16_t *size) {
+    assert(command == DATA_CMD_PICOPASS_SCAN && length == 0 && data == NULL);
+    assert(output != NULL && capacity >= HF_READER_OUTPUT_BYTES);
+    memset(output, 0, 33);
+    output[0] = 0x01;
+    memset(output + 1, 0xA5, 8);
+    *size = 33;
+    return STATUS_HF_TAG_OK;
+}
+static bool nfc_tag_15_default_image(tag_specific_type_t type, uint8_t *image, size_t capacity) {
+    assert(type == TAG_TYPE_PICOPASS && capacity >= PICOPASS_IMAGE_SIZE);
+    memset(image, 0xFF, PICOPASS_IMAGE_SIZE);
+    return true;
+}
+
 
 static tag_slot_specific_type_t slots[TAG_MAX_SLOT_NUM];
 static uint8_t active, mode, destination;

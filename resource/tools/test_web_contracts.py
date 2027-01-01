@@ -174,7 +174,7 @@ uint32_t fds_hash_bytes(uint32_t,const uint8_t *,size_t);
                 f'case {kind}: return {callback}(slot,type);' for kind, callback in factories))
             fixture = fixture.replace('/* FACTORY_TYPES */', ', '.join(kind for kind, _ in factories))
             nfc15 = (tags/'hf/nfc_15.c').read_text()
-            callbacks += '\n' + function(nfc15, 'image_blocks') + '\n' + function(nfc15, 'nfc_tag_15_factory')
+            callbacks += '\n' + function(nfc15, 'image_blocks') + '\n' + function(nfc15, 'nfc_tag_15_default_image') + '\n' + function(nfc15, 'nfc_tag_15_factory')
             callbacks += '\n' + function((tags/'hf/nfc_st25tb.c').read_text(), 'nfc_st25tb_data_factory')
             callbacks += '\n' + function((tags/'hf/nfc_desfire.c').read_text(), 'nfc_desfire_factory')
             callbacks += '\n' + function((tags/'hf/nfc_14a_4.c').read_text(), 'nfc_tag_14a_4_data_factory')
