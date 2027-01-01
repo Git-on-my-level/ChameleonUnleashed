@@ -211,7 +211,7 @@ SRC_FILES += $(SRC_COMMON)/web_update.c $(SRC_COMMON)/nordic_update.c $(wildcard
   $(LWIP)/src/netif/ethernet.c
 INC_FOLDERS += $(SDK_ROOT)/modules/nrfx/drivers/src $(PROJ_DIR)/net $(PROJ_DIR)/services $(TINYUSB)/src $(TINYUSB)/lib/networking $(LWIP)/src/include $(WEB_BUILD)
 # Keep web transport, dispatch and serialization small; retain default optimization for RF kernels.
-$(addprefix $(OUTPUT_DIRECTORY)/application/,http.c.o tcp.c.o tcp_in.c.o tcp_out.c.o api.c.o control.c.o device_api.c.o slot_api.c.o ble_api.c.o classic_batch.c.o classic_job.c.o hf_reader.c.o st25tb_reader.c.o st25tb_tearoff_command.c.o web_tearoff.c.o): CFLAGS += -Os
+$(addprefix $(OUTPUT_DIRECTORY)/application/,http.c.o tcp.c.o tcp_in.c.o tcp_out.c.o api.c.o control.c.o device_api.c.o slot_api.c.o ble_api.c.o classic_batch.c.o classic_job.c.o hf_reader.c.o st25tb_reader.c.o st25tb_tearoff_command.c.o web_tearoff.c.o app_cmd.c.o app_main.c.o tag_emulation.c.o fds_util.c.o slot_image.c.o picopass_cipher.c.o picopass_reader.c.o picopass_session.c.o lf_indala_psk.c.o lf_indala_data.c.o lf_pyramid_data.c.o lf_paradox_data.c.o nfca_commands.c.o nfc_mf1.c.o nfc_mf0_ntag.c.o nfc_seos.c.o nfc_desfire.c.o desfire_model.c.o desfire_reader.c.o st25tb_emulator.c.o st25tb_command.c.o st25tb_tearoff.c.o wiegand.c.o mf1_magic.c.o nfcv_reader_codec.c.o nfcv_reader.c.o type2_commands.c.o web_update.c.o nordic_update.c.o): CFLAGS += -Os
 
 # Include folders common to all targets
 INC_FOLDERS += \

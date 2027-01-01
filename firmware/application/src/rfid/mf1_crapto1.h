@@ -52,9 +52,6 @@ uint32_t lfsr_rollback_word(struct Crypto1State *s, uint32_t in, int fb);
 #define LF_POLY_EVEN (0x870804)
 #define BIT(x, n) ((x) >> (n) & 1)
 #define BEBIT(x, n) BIT(x, (n) ^ 24)
-#ifdef __OPTIMIZE_SIZE__
-int filter(uint32_t const x);
-#else
 static inline int filter(uint32_t const x) {
     uint32_t f;
 
@@ -65,5 +62,4 @@ static inline int filter(uint32_t const x) {
     f |= 0x0d938 >> (x >> 16 & 0xf) &  1;
     return BIT(0xEC57E80A, f);
 }
-#endif
 #endif
