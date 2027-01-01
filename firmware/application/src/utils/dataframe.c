@@ -27,6 +27,9 @@ static data_frame_cbk_t m_frame_process_cbk;
 
 data_source_t data_frame_source(void) { return processing_source; }
 
+uint32_t data_frame_request_generation(void) { return processing_generation; }
+uint32_t data_frame_generation(data_source_t source) { return generations[source]; }
+
 bool data_frame_reply_valid(void) {
     return generations[processing_source] == processing_generation;
 }

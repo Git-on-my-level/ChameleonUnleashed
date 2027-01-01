@@ -30,7 +30,7 @@ use std::sync::{
 #[derive(Parser)]
 #[command(name = "chameleon", about = "Chameleon Ultra console", version, color = clap::ColorChoice::Never)]
 struct Cli {
-    /// Serial port; discover a single connected Ultra when omitted.
+    /// Serial port. Omit to discover a single connected Chameleon.
     #[arg(long, global = true, value_hint = clap::ValueHint::FilePath)]
     port: Option<String>,
     /// Disable terminal colors.

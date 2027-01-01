@@ -62,7 +62,7 @@ int nfc_tag_15_save(tag_specific_type_t type, tag_data_buffer_t *buffer) {
 
 bool nfc_tag_15_factory(uint8_t slot, tag_specific_type_t type) {
     if (type == TAG_TYPE_PICOPASS) {
-        uint8_t image[PICOPASS_IMAGE_SIZE];
+        _Alignas(4) uint8_t image[PICOPASS_IMAGE_SIZE];
         memset(image, 0xFF, sizeof(image));
         static const uint8_t default_csn[8]  = {0x03, 0x1F, 0xEC, 0x8A, 0xF7, 0xFF, 0x12, 0xE0};
         static const uint8_t default_conf[8] = {0x12, 0xFF, 0xFF, 0xFF, 0x7F, 0x1F, 0xFF, 0x3C};
@@ -71,22 +71,18 @@ bool nfc_tag_15_factory(uint8_t slot, tag_specific_type_t type) {
         memcpy(image + 1 * 8, default_conf, 8);
         memcpy(image + 2 * 8, default_cc, 8);
         /* Blocks 3/4 (Kd/Kc) default to 0xFF..FF until loaded by the user. */
-        fds_slot_record_map_t map;
-        get_fds_map_by_slot_sense_type_for_dump(slot, TAG_SENSE_HF, &map);
-        return fds_write_sync(map.id, map.key, sizeof(image), image);
+        return tag_emulation_store_factory(slot, TAG_SENSE_HF, sizeof(image), image);
     }
     unsigned blocks = image_blocks(type);
     if (!blocks) return false;
-    uint8_t image[NFCV_IMAGE_MAX_SIZE] = {0xe0, 4, 3, 0, 3, 4, 5, 6};
+    _Alignas(4) uint8_t image[NFCV_IMAGE_MAX_SIZE] = {0xe0, 4, 3, 0, 3, 4, 5, 6};
     if (type == TAG_TYPE_SLIX) {
         image[2] = 1;
         image[3] = 0x10;
     }
     image[10] = 0x03;
     image[11] = 16;
-    fds_slot_record_map_t map;
-    get_fds_map_by_slot_sense_type_for_dump(slot, TAG_SENSE_HF, &map);
-    return fds_write_sync(map.id, map.key, NFCV_IMAGE_SIZE(blocks), image);
+    return tag_emulation_store_factory(slot, TAG_SENSE_HF, NFCV_IMAGE_SIZE(blocks), image);
 }
 
 void nfc_tag_15_sense_switch(bool enable) {

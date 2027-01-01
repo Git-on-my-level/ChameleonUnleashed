@@ -63,7 +63,7 @@ static unsigned radio_button;
 static unsigned radio_polls;
 static unsigned stops;
 static unsigned dispatches;
-static unsigned dispatched;
+static unsigned dispatched, previous_dispatch;
 static unsigned watches;
 static unsigned uninitializations;
 static bool rf_only;
@@ -90,8 +90,11 @@ static void tag_emulation_sense_end(void) {
     assert(restart_step++ == 0);
 }
 
-static void tag_emulation_save(void) {
+static void tag_emulation_sense_run(void) { assert(false); }
+
+static bool tag_emulation_save(void) {
     assert(restart_step++ == 1);
+    return true;
 }
 
 static unsigned sd_power_gpregret_clr(unsigned n, unsigned bits) {
@@ -129,7 +132,7 @@ static bool watching;
 static uint32_t last_window;
 static void *timer_arg;
 static unsigned timer_result;
-static const unsigned m_button_check_timer = 1;
+static const unsigned m_button_check_timer_a = 1, m_button_check_timer_b = 2;
 
 /* RADIO_CONSTANTS */
 
@@ -151,6 +154,7 @@ static unsigned app_timer_start(unsigned timer, uint32_t ticks, void *arg) {
     if (timer_result) {
         return timer_result;
     }
+    assert(timer == ((uintptr_t)arg == BUTTON_2 ? 1u : 2u));
     timer_at = now + ticks;
     timer_arg = arg;
     return NRF_SUCCESS;
@@ -195,6 +199,7 @@ static uint32_t settings_get_long_press_threshold(void) {
 
 static void run_button_function_by_settings(unsigned function) {
     dispatches++;
+    previous_dispatch = dispatched;
     dispatched = function;
 }
 
@@ -654,7 +659,36 @@ static void test_usb_backpressure(void) {
     last_window = 0;
 }
 
+static void test_overlap(void) {
+    // Hold A while B is tapped. Both release edges are queued before
+    // either timer fires and before the main loop can service A.
+    unsigned before = dispatches;
+    pins[BUTTON_2] = 1;
+    button_pin_handler(BUTTON_2, 0);
+    now = timer_at;
+    timer_button_event_handle(timer_arg);
+    now += 650;
+    pins[BUTTON_1] = 1;
+    button_pin_handler(BUTTON_1, 0);
+    now = timer_at;
+    timer_button_event_handle(timer_arg);
+    now += 70;
+    pins[BUTTON_2] = 0;
+    button_pin_handler(BUTTON_2, 0);
+    void *a = timer_arg;
+    pins[BUTTON_1] = 0;
+    button_pin_handler(BUTTON_1, 0);
+    now = timer_at;
+    timer_button_event_handle(a);
+    assert(m_check_pending_b);
+    timer_button_event_handle(timer_arg);
+    button_press_process();
+    assert(dispatches == before + 2 && previous_dispatch == long_config[0]);
+    assert(dispatched == short_config[1] && !app_buttons_pending());
+}
+
 int main(void) {
+    test_overlap();
     test_field_leds();
     test_usb_backpressure();
     test_radio_yield(BUTTON_1, false);
@@ -714,6 +748,7 @@ int main(void) {
     unsigned before = dispatches;
     button_press_process();
     assert(!app_buttons_pending() && dispatches == before);
+    timer_result = NRF_SUCCESS;
     /* Disabled actions still allow either debounced release to recover a
      * restricted boot; full startup continues to honor disabled actions. */
     buttons_disabled = true;

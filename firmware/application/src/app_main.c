@@ -46,8 +46,10 @@ NRF_LOG_MODULE_REGISTER();
 #endif
 #include "syssleep.h"
 #include "tag_emulation.h"
+#include "lf_tag_em.h"
 #include "usb_main.h"
 #include "services/control.h"
+#include "services/slot_api.h"
 #include "net/web_tearoff.h"
 #include "net/update_api.h"
 #include "web_update.h"
@@ -63,11 +65,12 @@ NRF_LOG_MODULE_REGISTER();
 #endif
 
 // Defining soft timers
-APP_TIMER_DEF(m_button_check_timer); // Timer for button debounce
+APP_TIMER_DEF(m_button_check_timer_a);
+APP_TIMER_DEF(m_button_check_timer_b);
 
-static uint32_t m_last_btn_press = 0;
+static uint32_t m_last_btn_press_a, m_last_btn_press_b;
 
-static volatile bool m_is_btn_long_press = false;
+static volatile bool m_long_press_a, m_long_press_b;
 static volatile bool m_is_btn_web_link_exit;
 
 static volatile bool m_is_b_btn_press = false;
@@ -75,9 +78,9 @@ static volatile bool m_is_a_btn_press = false;
 
 static volatile bool m_is_b_btn_release = false;
 static volatile bool m_is_a_btn_release = false;
-static volatile bool m_button_check_pending;
+static volatile bool m_check_pending_a, m_check_pending_b;
 
-static bool m_system_off_processing = false;
+static volatile bool m_system_off_processing = false;
 
 // NFC field generator state
 volatile bool m_is_field_on = false;
@@ -205,7 +208,7 @@ static void field_generator_rainbow_loop(void) {
  */
 bool app_buttons_pending(void) {
     return nrf_gpio_pin_read(BUTTON_1) || nrf_gpio_pin_read(BUTTON_2) ||
-           m_button_check_pending || m_is_a_btn_press || m_is_b_btn_press ||
+           m_check_pending_a || m_check_pending_b || m_is_a_btn_press || m_is_b_btn_press ||
            m_is_a_btn_release || m_is_b_btn_release;
 }
 
@@ -213,10 +216,12 @@ static void button_pin_handler(nrf_drv_gpiote_pin_t pin, nrf_gpiote_polarity_t a
     device_mode_t mode = get_device_mode();
     // Allow button operations in both tag and reader mode
     if (mode == DEVICE_MODE_TAG || mode == DEVICE_MODE_READER) {
-        static nrf_drv_gpiote_pin_t pin_static;                                  // Use static internal variables to store the GPIO where the current event occurred
-        pin_static = pin;                                                        // Cache the button that currently triggers the event into an internal variable
-        if (app_timer_start(m_button_check_timer, APP_TIMER_TICKS(50), &pin_static) == NRF_SUCCESS) {
-            m_button_check_pending = true;
+        // Each timer owns a stable button identity, even for simultaneous edges.
+        bool a = pin == BUTTON_2;
+        if (app_timer_start(a ? m_button_check_timer_a : m_button_check_timer_b,
+                            APP_TIMER_TICKS(50), (void *)(uintptr_t)pin) == NRF_SUCCESS) {
+            if (a) m_check_pending_a = true;
+            else m_check_pending_b = true;
         }
     }
 }
@@ -226,7 +231,9 @@ static void button_pin_handler(nrf_drv_gpiote_pin_t pin, nrf_gpiote_polarity_t a
  * @return None
  */
 static void timer_button_event_handle(void *arg) {
-    m_button_check_pending = false;
+    nrf_drv_gpiote_pin_t pin = (uintptr_t)arg;
+    if (pin == BUTTON_2) m_check_pending_a = false;
+    else m_check_pending_b = false;
     // if button press during shutdown, it's only to wake up quickly
     if (m_system_off_processing) {
         m_system_off_processing = false;
@@ -234,59 +241,27 @@ static void timer_button_event_handle(void *arg) {
         return;
     }
 
-    nrf_drv_gpiote_pin_t pin = *(nrf_drv_gpiote_pin_t *)arg;
-
-    // Check here if the current GPIO is at the pressed level
-    if (nrf_gpio_pin_read(pin) == 1) {
-        if (pin == BUTTON_1) {
-            // RF-only boots always allow a physical handoff to full controls.
-            if (ble_slave_rf_only() || tag_emulation_web_link_active() ||
-                    settings_get_button_press_config('b') != SettingsButtonDisable ||
-                    settings_get_long_button_press_config('b') != SettingsButtonDisable) {
-                NRF_LOG_INFO("BUTTON_B_PRESS");
-                m_is_b_btn_press = true;
-                m_is_btn_web_link_exit |= tag_emulation_web_link_active();
-                m_last_btn_press = app_timer_cnt_get();
-            }
+    bool a = pin == BUTTON_2;
+    char button = a ? 'a' : 'b';
+    volatile bool *pressed = a ? &m_is_a_btn_press : &m_is_b_btn_press;
+    volatile bool *released = a ? &m_is_a_btn_release : &m_is_b_btn_release;
+    uint32_t *start = a ? &m_last_btn_press_a : &m_last_btn_press_b;
+    if (nrf_gpio_pin_read(pin)) {
+        if (*pressed || *released) return;
+        if (ble_slave_rf_only() || tag_emulation_web_link_active() ||
+                settings_get_button_press_config(button) != SettingsButtonDisable ||
+                settings_get_long_button_press_config(button) != SettingsButtonDisable) {
+            *pressed = true;
+            m_is_btn_web_link_exit |= tag_emulation_web_link_active();
+            *start = app_timer_cnt_get();
         }
-        if (pin == BUTTON_2) {
-            if (ble_slave_rf_only() || tag_emulation_web_link_active() ||
-                    settings_get_button_press_config('a') != SettingsButtonDisable ||
-                    settings_get_long_button_press_config('a') != SettingsButtonDisable) {
-                NRF_LOG_INFO("BUTTON_A_PRESS");
-                m_is_a_btn_press = true;
-                m_is_btn_web_link_exit |= tag_emulation_web_link_active();
-                m_last_btn_press = app_timer_cnt_get();
-            }
-        }
-    }
-
-    if (nrf_gpio_pin_read(pin) == 0) {
-        uint32_t now = app_timer_cnt_get();
-        uint32_t ticks = app_timer_cnt_diff_compute(now, m_last_btn_press);
-
-        bool is_long_press = ticks > APP_TIMER_TICKS(settings_get_long_press_threshold());
-
-        if (pin == BUTTON_1 && m_is_b_btn_press == true) {
-            m_is_b_btn_release = true;
-            m_is_b_btn_press = false;
-            if (!is_long_press) {
-                NRF_LOG_INFO("BUTTON_B_RELEASE_SHORT");
-            } else {
-                NRF_LOG_INFO("BUTTON_B_RELEASE_LONG");
-            }
-            m_is_btn_long_press = is_long_press;
-        }
-        if (pin == BUTTON_2 && m_is_a_btn_press == true) {
-            m_is_a_btn_release = true;
-            m_is_a_btn_press = false;
-            if (!is_long_press) {
-                NRF_LOG_INFO("BUTTON_A_RELEASE_SHORT");
-            } else {
-                NRF_LOG_INFO("BUTTON_A_RELEASE_LONG");
-            }
-            m_is_btn_long_press = is_long_press;
-        }
+    } else if (*pressed) {
+        uint32_t ticks = app_timer_cnt_diff_compute(app_timer_cnt_get(), *start);
+        bool held = ticks > APP_TIMER_TICKS(settings_get_long_press_threshold());
+        if (a) m_long_press_a = held;
+        else m_long_press_b = held;
+        *pressed = false;
+        *released = true;
     }
 }
 
@@ -296,7 +271,9 @@ static void button_init(void) {
     ret_code_t err_code;
 
     // Non-exact timer for initializing button anti-shake
-    err_code = app_timer_create(&m_button_check_timer, APP_TIMER_MODE_SINGLE_SHOT, timer_button_event_handle);
+    err_code = app_timer_create(&m_button_check_timer_a, APP_TIMER_MODE_SINGLE_SHOT, timer_button_event_handle);
+    APP_ERROR_CHECK(err_code);
+    err_code = app_timer_create(&m_button_check_timer_b, APP_TIMER_MODE_SINGLE_SHOT, timer_button_event_handle);
     APP_ERROR_CHECK(err_code);
 
     // Configure SENSE mode, select false for sense configuration
@@ -313,13 +290,50 @@ static void button_init(void) {
     nrf_drv_gpiote_in_event_enable(BUTTON_2, true);
 }
 
+static bool hold_for_shutdown(void) {
+    bool ready;
+    CRITICAL_REGION_ENTER();
+    ready = g_is_low_battery_shutdown ||
+            (!g_is_tag_emulating && !m_is_field_on && !nrfx_nfct_field_check() && !lf_tag_125khz_is_emulating());
+    if (ready) tag_emulation_sense_hold(true);
+    CRITICAL_REGION_EXIT();
+    return ready;
+}
+
+static bool prepare_system_off(void) {
+    if (tag_emulation_save()) return true;
+    NRF_LOG_ERROR("Slot persistence failed before shutdown");
+    // Battery protection takes priority over a retry at zero charge.
+    if (g_is_low_battery_shutdown) return true;
+    m_system_off_processing = false;
+    tag_emulation_sense_hold(false);
+    light_up_by_slot();
+    sleep_timer_start(SLEEP_DELAY_MS_BUTTON_CLICK);
+    return false;
+}
+
+// The hold uninitializes the emulators. Arm only field detection for
+// system-off and the final LF sample, without resuming any RF callbacks.
+static void arm_shutdown_wake(void) {
+    CRITICAL_REGION_ENTER();
+    NRF_NFCT->INTENCLR = NRF_NFCT_DISABLE_ALL_INT;
+    if (is_slot_enabled(tag_emulation_get_slot(), TAG_SENSE_HF)) NRF_NFCT->TASKS_SENSE = 1;
+    lf_tag_init_comparator();
+    NRF_LPCOMP->INTENCLR = LPCOMP_INTENCLR_CROSS_Msk | LPCOMP_INTENCLR_UP_Msk |
+                          LPCOMP_INTENCLR_DOWN_Msk | LPCOMP_INTENCLR_READY_Msk;
+    CRITICAL_REGION_EXIT();
+}
+
 /**@brief The implementation function to enter deep hibernation
  */
 static void system_off_enter(void) {
     ret_code_t ret;
     m_system_off_processing = true;
-    // Save tag data
-    tag_emulation_save();
+    if (!hold_for_shutdown()) {
+        m_system_off_processing = false;
+        sleep_timer_start(SLEEP_DELAY_MS_BUTTON_CLICK);
+        return;
+    }
 
     if (g_is_low_battery_shutdown) {
         // Don't create too complex animations, just blink LED1 three times.
@@ -362,6 +376,7 @@ static void system_off_enter(void) {
         }
         rgb_marquee_stop();
         if (!m_system_off_processing) {
+            tag_emulation_sense_hold(false);
             for (uint8_t i = 0; i < RGB_LIST_NUM; i++) {
                 nrf_gpio_pin_clear(p_led_array[i]);
             }
@@ -371,10 +386,10 @@ static void system_off_enter(void) {
         }
     }
 
-    // Disable the HF NFC event first
-    NRF_NFCT->INTENCLR = NRF_NFCT_DISABLE_ALL_INT;
-    // Then disable the LF LPCOMP event
-    NRF_LPCOMP->INTENCLR = LPCOMP_INTENCLR_CROSS_Msk | LPCOMP_INTENCLR_UP_Msk | LPCOMP_INTENCLR_DOWN_Msk | LPCOMP_INTENCLR_READY_Msk;
+    // Save after any cancellable animation and before disabling wake sources.
+    if (!prepare_system_off()) return;
+
+    arm_shutdown_wake();
 
     // Configure RAM hibernation hold
     uint32_t ram8_retention = // RAM8 Each section has 32KB capacity
@@ -564,9 +579,6 @@ static void check_wakeup_src(void) {
         memset(noinit_addr, 0xFF, 0x8000);
         NRF_LOG_INFO("Reset noinit ram done.");
 
-        // Initialize the default card slot data.
-        tag_emulation_factory_init();
-
         // RGB
         uint8_t animation_config = settings_get_animation_config();
         if (animation_config == SettingsAnimationModeFull) {
@@ -611,7 +623,7 @@ static void cycle_slot(bool dec) {
         slot_new = tag_emulation_slot_find_next(slot_now);
     }
     // Update status only if the new card slot switch is valid
-    tag_emulation_change_slot(slot_new, true); // Tell the analog card module that we need to switch card slots
+    if (!tag_emulation_change_slot(slot_new, true)) return;
     // Turn off the LEDs in case we were showing the battery status
     rgb_marquee_stop();
     uint32_t *led_pins = hw_get_led_array();
@@ -684,11 +696,35 @@ static void offline_status_ok(void) {
     offline_status_blink_color(RGB_GREEN);
 }
 
-static void btn_fn_copy_lf(uint8_t slot, tag_specific_type_t type) {
+// Both sides share the active slot's RAM buffers. Only switch after a
+// successful scan, and initialize just that side with a fresh factory image.
+static bool prepare_clone_side(uint8_t slot, tag_specific_type_t type, tag_sense_type_t sense) {
+    bool selected = tag_emulation_get_slot() == slot;
+    tag_sense_type_t other = sense == TAG_SENSE_HF ? TAG_SENSE_LF : TAG_SENSE_HF;
+    // Before selection both sides must still be empty. After selection the
+    // other side may contain the first image of this same button action.
+    if ((!selected && !tag_emulation_side_empty(slot, other)) ||
+        !tag_emulation_side_empty(slot, sense) || !tag_emulation_factory_blank(slot, type)) return false;
+    if (!selected && !tag_emulation_change_slot(slot, false)) return false;
+    return tag_emulation_load_clone(slot, type);
+}
+
+static bool save_clone_name(uint8_t slot, tag_sense_type_t sense) {
+    uint8_t nick[36] = {6, 'c', 'l', 'o', 'n', 'e', 'd'};
+    fds_slot_record_map_t map;
+    get_fds_map_by_slot_sense_type_for_nick(slot, sense, &map);
+    return fds_create_sync(map.id, map.key, sizeof(nick), nick, NULL) &&
+           fds_record_matches(map.id, map.key, sizeof(nick), nick);
+}
+
+// A missing tag on one side is normal. A storage failure aborts the action.
+typedef enum { COPY_MISS, COPY_OK, COPY_FAILED } copy_result_t;
+
+static copy_result_t btn_fn_copy_lf(uint8_t slot, tag_specific_type_t type) {
     tag_data_buffer_t *buffer = get_buffer_by_tag_type(type);
     if (buffer == NULL) {
-        // empty HF slot, nothing to do
-        return;
+        // No configured template on this side.
+        return COPY_MISS;
     }
     size_t size = 0;
     uint8_t id_buffer[16] = {0x00};
@@ -713,8 +749,7 @@ static void btn_fn_copy_lf(uint8_t slot, tag_specific_type_t type) {
                 detected_type == TAG_TYPE_EM410X_ELECTRA ? TAG_TYPE_EM410X_ELECTRA : TAG_TYPE_EM410X;
 
             // If we read Electra but the slot was classic (or vice versa), switch slot type automatically.
-            if (new_type != type) {
-                tag_emulation_change_type(slot, new_type);
+            if (status == STATUS_LF_TAG_OK && new_type != type) {
                 type = new_type;
             }
 
@@ -734,34 +769,25 @@ static void btn_fn_copy_lf(uint8_t slot, tag_specific_type_t type) {
             break;
         default:
             NRF_LOG_ERROR("Unsupported LF tag type")
-            offline_status_error();
+            return COPY_MISS;
     }
 
     if (status == STATUS_LF_TAG_OK) {
+        if (!prepare_clone_side(slot, type, TAG_SENSE_LF)) return COPY_FAILED;
         memcpy(buffer->buffer, data, size);
-        tag_emulation_load_by_buffer(type, false);
+        if (!tag_emulation_load_by_buffer(type, false)) return COPY_FAILED;
         NRF_LOG_INFO("Offline lf tag copied")
 
-        char *nick = "cloned";
-        uint8_t nick_buffer[36];
-        nick_buffer[0] = strlen(nick);
-        memcpy(nick_buffer + 1, nick, nick_buffer[0]);
-
-        fds_slot_record_map_t map_info;
-        get_fds_map_by_slot_sense_type_for_nick(slot, TAG_SENSE_LF, &map_info);
-        fds_write_sync(map_info.id, map_info.key, sizeof(nick_buffer), nick_buffer);
-        offline_status_ok();
-    } else {
-        NRF_LOG_INFO("No lf tag found");
-        offline_status_error();
+        return save_clone_name(slot, TAG_SENSE_LF) ? COPY_OK : COPY_FAILED;
     }
+    return COPY_MISS;
 }
 
-static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
+static copy_result_t btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
     tag_data_buffer_t *buffer = get_buffer_by_tag_type(type);
     if (buffer == NULL) {
-        // empty HF slot, nothing to do
-        return;
+        // No configured template on this side.
+        return COPY_MISS;
     }
 
     uint8_t status = 0;
@@ -791,12 +817,11 @@ static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
         }
         default:
             NRF_LOG_ERROR("Unsupported HF tag type")
-            offline_status_error();
             break;
     }
 
     if (antres == NULL) {
-        return;
+        return COPY_MISS;
     }
 
     pcd_14a_reader_antenna_on();
@@ -807,6 +832,8 @@ static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
     status = pcd_14a_reader_scan_auto(&tag);
     pcd_14a_reader_antenna_off();
     if (status == STATUS_HF_TAG_OK) {
+        if (tag.ats_len > NFC_TAG_14A_ATS_MAX) return COPY_FAILED;
+        if (!prepare_clone_side(slot, type, TAG_SENSE_HF)) return COPY_FAILED;
         // copy uid
         antres->size = tag.uid_len;
         memcpy(antres->uid, tag.uid, tag.uid_len);
@@ -819,27 +846,25 @@ static void btn_fn_copy_hf(uint8_t slot, tag_specific_type_t type) {
         memcpy(antres->ats.data, tag.ats, tag.ats_len);
         NRF_LOG_INFO("Offline HF uid copied")
 
-        char *nick = "cloned";
-        uint8_t nick_buffer[36];
-        nick_buffer[0] = strlen(nick);
-        memcpy(nick_buffer + 1, nick, nick_buffer[0]);
-
-        fds_slot_record_map_t map_info;
-        get_fds_map_by_slot_sense_type_for_nick(slot, TAG_SENSE_HF, &map_info);
-        fds_write_sync(map_info.id, map_info.key, sizeof(nick_buffer), nick_buffer);
-        offline_status_ok();
-    } else {
-        NRF_LOG_INFO("No HF tag found");
-        offline_status_error();
+        return save_clone_name(slot, TAG_SENSE_HF) ? COPY_OK : COPY_FAILED;
     }
+    return COPY_MISS;
 }
 
-// fast detect a 14a tag uid to sim
 static void btn_fn_copy_ic_uid(void) {
-    // get 14a tag res buffer;
-    uint8_t slot_now = tag_emulation_get_slot();
+    if (!tag_emulation_config_trusted()) {
+        offline_status_error();
+        return;
+    }
+    uint8_t destination = tag_emulation_get_slot();
     tag_slot_specific_type_t tag_types;
-    tag_emulation_get_specific_types_by_slot(slot_now, &tag_types);
+    tag_emulation_get_specific_types_by_slot(destination, &tag_types);
+    destination = tag_emulation_first_empty_slot();
+    if (destination == TAG_MAX_SLOT_NUM ||
+            (tag_types.tag_hf == TAG_TYPE_UNDEFINED && tag_types.tag_lf == TAG_TYPE_UNDEFINED)) {
+        offline_status_error();
+        return;
+    }
 
     bool is_in_reader_mode = get_device_mode() == DEVICE_MODE_READER;
     // first, we need switch to reader mode.
@@ -850,8 +875,17 @@ static void btn_fn_copy_ic_uid(void) {
         NRF_LOG_INFO("Start reader mode to offline copy.")
     }
 
-    btn_fn_copy_lf(slot_now, tag_types.tag_lf);
-    btn_fn_copy_hf(slot_now, tag_types.tag_hf);
+    copy_result_t lf = btn_fn_copy_lf(destination, tag_types.tag_lf);
+    copy_result_t hf = lf == COPY_FAILED ? COPY_MISS : btn_fn_copy_hf(destination, tag_types.tag_hf);
+    if (lf != COPY_FAILED && hf != COPY_FAILED && (lf == COPY_OK || hf == COPY_OK) &&
+            tag_emulation_save() &&
+            (lf != COPY_OK || tag_emulation_verify_clone(TAG_SENSE_LF)) &&
+            (hf != COPY_OK || tag_emulation_verify_clone(TAG_SENSE_HF))) {
+        offline_status_ok();
+    } else {
+        offline_status_error();
+    }
+    if (tag_emulation_get_slot() == destination) light_up_by_slot();
 
     // keep reader mode or exit reader mode.
     if (!is_in_reader_mode) {
@@ -957,7 +991,12 @@ static void run_button_function_by_settings(settings_button_function_t sbf) {
 /* Leave RF-only startup before a button can change profiles or invoke crypto. */
 static void restart_full_boot(void) {
     tag_emulation_sense_end();
-    tag_emulation_save();
+    if (!tag_emulation_save()) {
+        m_is_a_btn_release = m_is_b_btn_release = false;
+        tag_emulation_sense_run();
+        sleep_timer_start(SLEEP_DELAY_MS_BUTTON_CLICK);
+        return;
+    }
     APP_ERROR_CHECK(sd_power_gpregret_clr(1, GPREGRET_CLEAR_VALUE_DEFAULT));
     APP_ERROR_CHECK(sd_power_gpregret_set(1, FULL_BOOT_GPREGRET2));
     APP_ERROR_CHECK(sd_nvic_SystemReset());
@@ -985,7 +1024,7 @@ static void button_press_process(void) {
         }
         hf_sniff_stop();
         if (m_is_a_btn_release) {
-            if (!m_is_btn_long_press) {
+            if (!m_long_press_a) {
                 run_button_function_by_settings(settings_get_button_press_config('a'));
             } else {
                 run_button_function_by_settings(settings_get_long_button_press_config('a'));
@@ -993,7 +1032,7 @@ static void button_press_process(void) {
             m_is_a_btn_release = false;
         }
         if (m_is_b_btn_release) {
-            if (!m_is_btn_long_press) {
+            if (!m_long_press_b) {
                 run_button_function_by_settings(settings_get_button_press_config('b'));
             } else {
                 run_button_function_by_settings(settings_get_long_button_press_config('b'));
@@ -1156,6 +1195,7 @@ int main(void) {
         web_update_poll();
         web_tearoff_poll();
         // Data pack process
+        slot_serial_poll();
         data_frame_process();
         ble_api_poll();
         classic_job_poll();

@@ -48,7 +48,6 @@ static void set_slot_light_color(uint8_t c) {color=c;}
 static void light_up_by_slot(void) {lights++;}
 static uint32_t settings_get_sleep_timeout(void) {return 8123;}
 static void sleep_timer_start(uint32_t value) {timeout=value;}
-static void tag_emulation_factory_init(void) {assert(false);}
 static void rgb_marquee_sweep_from_to(uint8_t c, uint8_t a, uint8_t b) {(void)c;(void)a;(void)b;}
 static void rgb_marquee_symmetric_in(uint8_t c, uint8_t s) {(void)c;(void)s;}
 static unsigned nrfx_power_usbstatus_get(void) {return 1;}

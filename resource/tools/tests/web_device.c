@@ -25,8 +25,9 @@ void tag_emulation_get_specific_types_by_slot(uint8_t slot, tag_slot_specific_ty
 }
 bool is_slot_enabled(uint8_t slot, tag_sense_type_t sense) { return sense == TAG_SENSE_HF; }
 void get_fds_map_by_slot_sense_type_for_nick(uint8_t slot, tag_sense_type_t sense, void *map) { memset(map, 0, 4); }
-bool fds_read_sync(uint16_t id, uint16_t key, uint16_t *length, uint8_t *buffer) {
-    memset(buffer, 'x', *length); buffer[0] = nick_size; return true;
+uint32_t fds_read_result(uint16_t id, uint16_t key, uint16_t *length, uint8_t *buffer) {
+    if (nick_size == 254) return 3;
+    memset(buffer, 'x', *length); buffer[0] = nick_size; return 0;
 }
 uint8_t settings_get_animation_config(void) { return animation; }
 void settings_set_animation_config(uint8_t value) { mutations++; animation = value; }
@@ -56,6 +57,9 @@ int main(void) {
     assert(output[0] == 3 && output[1] == 233 && output[2] == 0 && output[3] == 100 && output[4] == 1);
     assert(output[5] == 4 && output[10] == 4);
     nick_size = 255;
+    r = web_device_request(API_SLOT, 0, NULL, 0, output, sizeof(output));
+    assert(r.status == 500);
+    nick_size = 254;
     r = web_device_request(API_SLOT, 0, NULL, 0, output, sizeof(output));
     assert(r.status == 200 && r.size == 15 && output[5] == 0 && output[6] == 0);
     assert(web_device_request(API_SLOT, 8, NULL, 0, output, sizeof(output)).status == 404);

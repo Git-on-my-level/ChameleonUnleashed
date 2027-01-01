@@ -1,6 +1,7 @@
 #include "lf_tag_em.h"
 
 #include <stdint.h>
+#include <string.h>
 
 #include "bsp_delay.h"
 #include "fds_util.h"
@@ -108,7 +109,7 @@ static void lpcomp_event_handler(nrf_lpcomp_event_t event) {
     NRF_LOG_INFO("LF FIELD DETECTED");
 }
 
-static void lpcomp_init(void) {
+void lf_tag_init_comparator(void) {
     nrfx_lpcomp_config_t cfg = NRFX_LPCOMP_DEFAULT_CONFIG;
     cfg.input = LF_RSSI;
     cfg.hal.reference = NRF_LPCOMP_REF_SUPPLY_1_16;
@@ -175,7 +176,7 @@ static void lf_sense_enable(void) {
     APP_ERROR_CHECK(app_hfclk_acquire(HFCLK_LF));
     APP_ERROR_CHECK(app_hfclk_wait());
 
-    lpcomp_init();
+    lf_tag_init_comparator();
     pwm_init();  // use precise hardware pwm to broadcast card id
     if (is_lf_field_exists()) {
         lpcomp_event_handler(NRF_LPCOMP_EVENT_UP);
@@ -185,7 +186,7 @@ static void lf_sense_enable(void) {
 static void lf_sense_disable(void) {
     nrfx_pwm_uninit(&m_broadcast);
     nrfx_lpcomp_uninit();
-    m_pwm_seq = NULL;
+    // A cancelled shutdown resumes the same loaded LF image and PWM sequence.
     m_is_lf_emulating = false;
     APP_ERROR_CHECK(app_hfclk_release(HFCLK_LF));
 }
@@ -371,13 +372,14 @@ int lf_tag_viking_data_savecb(tag_specific_type_t type, tag_data_buffer_t *buffe
     return m_tag_type == TAG_TYPE_VIKING ? LF_VIKING_TAG_ID_SIZE : 0;
 }
 
-bool lf_tag_data_factory(uint8_t slot, tag_specific_type_t tag_type, uint8_t *tag_id, uint16_t length) {
-    // write data to flash
+bool lf_tag_data_factory(uint8_t slot, tag_specific_type_t tag_type, const uint8_t *tag_id, uint16_t length) {
+    // FDS retains a word-aligned pointer and reads the entire final word.
+    uint32_t padded[4] = {0};
+    if (!length || length > sizeof(padded)) return false;
+    memcpy(padded, tag_id, length);
     tag_sense_type_t sense_type = get_sense_type_from_tag_type(tag_type);
-    fds_slot_record_map_t map_info;  // Get the special card slot FDS record information
-    get_fds_map_by_slot_sense_type_for_dump(slot, sense_type, &map_info);
     // Call the blocked FDS to write the function, and write the data of the specified field type of the card slot into the Flash
-    bool ret = fds_write_sync(map_info.id, map_info.key, length, (uint8_t *)tag_id);
+    bool ret = tag_emulation_store_factory(slot, sense_type, length, padded);
     if (ret) {
         NRF_LOG_INFO("Factory slot data success.");
     } else {
@@ -399,9 +401,9 @@ bool lf_tag_em410x_data_factory(uint8_t slot, tag_specific_type_t tag_type) {
 
     switch (tag_type) {
         case TAG_TYPE_EM410X_ELECTRA:
-            return lf_tag_data_factory(slot, tag_type, (uint8_t *)tag_id_electra, sizeof(tag_id_electra));
+            return lf_tag_data_factory(slot, tag_type, tag_id_electra, sizeof(tag_id_electra));
         case TAG_TYPE_EM410X:
-            return lf_tag_data_factory(slot, tag_type, (uint8_t *)tag_id_base, sizeof(tag_id_base));
+            return lf_tag_data_factory(slot, tag_type, tag_id_base, sizeof(tag_id_base));
         default:
             return false;
     }

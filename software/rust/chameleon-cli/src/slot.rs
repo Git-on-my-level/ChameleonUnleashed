@@ -2,6 +2,7 @@
 use crate::{selection, slot_file, ui};
 use chameleon_client::{Client, Result, SLOT_TYPES, Sense, Slot, type_name, type_sense};
 use clap::{Args, Subcommand, ValueEnum};
+mod backup;
 mod command;
 mod dump;
 mod setup;
@@ -47,6 +48,9 @@ fn identity_fields(image: &chameleon_client::SlotImage) -> Result<Vec<(&'static 
                 nfc_native::formats::flipper::hex(&bytes[5 + uid_bytes..]),
             ));
         }
+    } else if matches!(image.tag_type, 202 | 203 | 300 | 1510) {
+        // These models have an opaque serial image only.
+        return Ok(fields);
     } else if image.tag_type == 1300 {
         fields.push((
             "UID",
@@ -232,6 +236,29 @@ pub fn run(
         && std::io::stderr().is_terminal()
         && std::env::var("TERM").is_ok_and(|term| term != "dumb");
     // File and script validation precede discovery or any mutation.
+    if let Some(Command::Restore {
+        file,
+        mappings,
+        replace,
+        yes,
+    }) = &options.command
+    {
+        let backup = backup::Backup::read(file)?;
+        let plan = backup.plan(mappings)?;
+        let (mut client, lite) = Client::connect_slots(port, cancelled)?;
+        if lite {
+            ui::warning("Lite cannot stop emulation. Keep it away from RF fields during restore");
+        }
+        return backup::restore(&mut client, &plan, *replace, *yes, allowed);
+    }
+    if let Some(Command::Backup { output }) = &options.command {
+        backup::check_output(output)?;
+        let (mut client, lite) = Client::connect_slots(port, cancelled)?;
+        if lite {
+            ui::warning("Keep Lite away from RF fields during backup");
+        }
+        return backup::save(&mut client, output);
+    }
     let image = if let Some(Command::Load {
         file,
         name,
@@ -270,7 +297,11 @@ pub fn run(
         chameleon_client::validate_name(name)?;
     }
     validate_script(options.command.as_ref(), allowed)?;
-    let mut client = Client::connect(port, cancelled)?;
+    let mut client = if matches!(options.command, Some(Command::List)) {
+        Client::connect_slots(port, cancelled)?.0
+    } else {
+        Client::connect(port, cancelled)?
+    };
     if matches!(options.command, Some(Command::Stop)) {
         client.set_reader_mode(true)?;
         ui::result(true, "Emulation stopped · reader mode");
@@ -434,7 +465,10 @@ fn validate_script(command: Option<&Command>, allowed: bool) -> Result<()> {
         return Ok(());
     }
     let number = match command {
-        None | Some(Command::List | Command::Stop) => return Ok(()),
+        None
+        | Some(Command::List | Command::Stop | Command::Backup { .. } | Command::Restore { .. }) => {
+            return Ok(());
+        }
         Some(
             Command::Info { slot }
             | Command::Start { slot }
@@ -573,7 +607,11 @@ fn execute(
         Command::Clear { target, yes } => {
             let number = choose_slot(slots, target.slot, allowed, false)?;
             let sense = choose_sense(&target, &slots[(number - 1) as usize], allowed)?;
-            if !selection::confirm(&format!("Clear slot {number} {sense:?}?"), yes, allowed)? {
+            if !selection::confirm(
+                &format!("Clear slot {number} {sense:?} image and nickname?"),
+                yes,
+                allowed,
+            )? {
                 return Ok(());
             }
             client.clear_slot(number, sense)?;
@@ -596,16 +634,8 @@ fn execute(
                 }
             };
             let sense = type_sense(id)?;
-            if slots[(number - 1) as usize].side(sense).tag_type != 0
-                && !selection::confirm(
-                    &format!(
-                        "Replace slot {number} {sense:?} with {} defaults?",
-                        type_name(id)
-                    ),
-                    yes,
-                    allowed,
-                )?
-            {
+            let side = slots[(number - 1) as usize].side(sense);
+            if !confirm_factory(client, number, sense, side, yes, allowed)? {
                 return Ok(());
             }
             client.initialize_slot(number, id)?;
@@ -615,9 +645,53 @@ fn execute(
             );
         }
         command @ Command::Setup { .. } => setup(command, client, slots, allowed)?,
-        Command::Stop => unreachable!(),
+        Command::Stop | Command::Backup { .. } | Command::Restore { .. } => unreachable!(),
     }
     Ok(())
+}
+
+fn confirm_factory(
+    client: &mut Client,
+    number: u8,
+    sense: Sense,
+    side: &chameleon_client::SlotSide,
+    yes: bool,
+    allowed: bool,
+) -> Result<bool> {
+    if side.tag_type != 0 {
+        return selection::confirm(
+            &format!("Replace slot {number} {sense:?} · {}?", label(side)),
+            yes,
+            allowed,
+        );
+    }
+    confirm_unconfigured(
+        side.factory_vacancy(client.slot_vacant(number, sense)?),
+        number,
+        sense,
+        yes,
+        allowed,
+    )
+}
+
+fn confirm_unconfigured(
+    vacant: Option<bool>,
+    number: u8,
+    sense: Sense,
+    yes: bool,
+    allowed: bool,
+) -> Result<bool> {
+    match vacant {
+        Some(true) => Ok(true),
+        Some(false) => Err(format!(
+            "Cannot verify slot {number} {sense:?} is empty. Inspect its dump and nickname before clearing it"
+        ).into()),
+        None => selection::confirm(
+            &format!("Legacy firmware cannot verify vacancy. Overwrite any data in slot {number} {sense:?}?"),
+            yes,
+            allowed,
+        ),
+    }
 }
 
 pub(crate) fn save_image(
@@ -635,13 +709,7 @@ pub(crate) fn save_image(
     }
     let sense = image.sense()?;
     let side = slots[(number - 1) as usize].side(sense);
-    if side.tag_type != 0
-        && !selection::confirm(
-            &format!("Replace slot {number} {sense:?} · {}?", label(side)),
-            yes,
-            allowed,
-        )?
-    {
+    if !confirm_factory(client, number, sense, side, yes, allowed)? {
         return Ok(());
     }
     ui::warning(
@@ -665,6 +733,21 @@ pub(crate) fn save_image(
 mod tests {
     use super::*;
     use chameleon_client::SlotSide;
+
+    #[test]
+    fn unconfigured_factory_requires_proven_vacancy_or_legacy_confirmation() {
+        let check = |vacant, yes| confirm_unconfigured(vacant, 2, Sense::Lf, yes, false);
+        assert!(check(Some(true), false).unwrap());
+        assert!(
+            check(None, false)
+                .unwrap_err()
+                .to_string()
+                .contains("--yes")
+        );
+        assert!(check(None, true).unwrap());
+        assert!(check(Some(false), true).is_err());
+        assert!(check(Some(false), false).is_err());
+    }
 
     #[test]
     fn image_information_decodes_rf_activation_and_lf_fields_without_transport_headers() {
@@ -710,11 +793,13 @@ mod tests {
             Slot {
                 number: 1,
                 hf: SlotSide {
+                    legacy_empty_name: false,
                     tag_type: 1001,
                     enabled: true,
                     name: "Badge entrée principale".into(),
                 },
                 lf: SlotSide {
+                    legacy_empty_name: false,
                     tag_type: 100,
                     enabled: false,
                     name: "Porte".into(),
@@ -723,11 +808,13 @@ mod tests {
             Slot {
                 number: 2,
                 hf: SlotSide {
+                    legacy_empty_name: false,
                     tag_type: 1101,
                     enabled: false,
                     name: "Test".into(),
                 },
                 lf: SlotSide {
+                    legacy_empty_name: false,
                     tag_type: 0,
                     enabled: false,
                     name: String::new(),

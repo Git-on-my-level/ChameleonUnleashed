@@ -2,6 +2,7 @@
 #define TAG_PERSISTENCE_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #include "tag_base_type.h"
 
@@ -9,6 +10,8 @@ typedef struct {
     uint16_t key;
     uint16_t id;
 } fds_slot_record_map_t;
+
+bool tag_emulation_store_factory(uint8_t slot, tag_sense_type_t sense, uint16_t length, void *bytes);
 
 /**
  * According to the specified card slot and card field type, obtain the mapping object of the FDS information of the corresponding card data

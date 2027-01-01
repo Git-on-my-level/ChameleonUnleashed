@@ -719,3 +719,39 @@ fn firmware_packages_are_validated_and_previewed_without_usb_or_external_tools()
     assert!(invalid.stdout.is_empty());
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn slot_backup_rejects_existing_output_and_corrupt_unmapped_images_before_usb() {
+    let file = std::env::temp_dir().join(format!(
+        "chameleon-backup-{}-{}.json",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let backup = serde_json::json!({"version":1,"sides":[
+        {"slot":1,"sense":"Lf","name":"","enabled":true,
+         "image":{"version":1,"tag_type":100,"identity":[],"options":[],"memory":[1,2,3,4,5]}},
+        {"slot":8,"sense":"Lf","name":"","enabled":false,
+         "image":{"version":1,"tag_type":100,"identity":[],"options":[],"memory":[1]}}
+    ]});
+    std::fs::write(&file, backup.to_string()).unwrap();
+    let path = file.to_str().unwrap();
+    let existing = run(&["--port", "/missing-chameleon", "slot", "backup", "-o", path]);
+    let corrupt = run(&[
+        "--port",
+        "/missing-chameleon",
+        "slot",
+        "restore",
+        path,
+        "--map",
+        "1:3",
+    ]);
+    let data = std::fs::read_to_string(&file).unwrap();
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(data, backup.to_string());
+    assert!(!existing.status.success() && !corrupt.status.success());
+    assert!(String::from_utf8_lossy(&existing.stderr).contains("already exists"));
+    assert!(String::from_utf8_lossy(&corrupt.stderr).contains("Backup slot 8"));
+}

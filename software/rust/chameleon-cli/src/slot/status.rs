@@ -411,11 +411,13 @@ mod tests {
             &Slot {
                 number: 2,
                 hf: SlotSide {
+                    legacy_empty_name: false,
                     tag_type: 1103,
                     enabled: true,
                     name: "Badge entrée".into(),
                 },
                 lf: SlotSide {
+                    legacy_empty_name: false,
                     tag_type: 0,
                     enabled: false,
                     name: String::new(),
@@ -470,11 +472,13 @@ mod tests {
         let slot = Slot {
             number: 1,
             hf: SlotSide {
+                legacy_empty_name: false,
                 tag_type: 1001,
                 enabled: false,
                 name: "Stored badge".into(),
             },
             lf: SlotSide {
+                legacy_empty_name: false,
                 tag_type: 100,
                 enabled: false,
                 name: String::new(),

@@ -14,13 +14,24 @@ impl Sense {
         if self == Self::Hf { 2 } else { 1 }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotSide {
     pub tag_type: u16,
     pub enabled: bool,
     pub name: String,
+    /// A successful legacy 1008 read proves a record exists even with no bytes.
+    pub legacy_empty_name: bool,
 }
-#[derive(Clone, Debug)]
+impl SlotSide {
+    pub fn factory_vacancy(&self, probe: Option<bool>) -> Option<bool> {
+        if self.legacy_empty_name || !self.name.is_empty() {
+            Some(false)
+        } else {
+            probe
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Slot {
     pub number: u8,
     pub hf: SlotSide,
@@ -63,6 +74,7 @@ pub const SLOT_TYPES: &[(u16, &str)] = &[
     (1300, "desfire"),
     (1500, "slix-l"),
     (1501, "slix"),
+    (1510, "picopass"),
     (2000, "st25tb512-at"),
     (100, "em410x"),
     (104, "electra"),
@@ -71,6 +83,9 @@ pub const SLOT_TYPES: &[(u16, &str)] = &[
     (180, "jablotron"),
     (200, "hid-prox"),
     (201, "ioprox"),
+    (202, "pyramid"),
+    (203, "paradox"),
+    (300, "indala"),
     (310, "idteck"),
 ];
 pub fn type_name(id: u16) -> String {
@@ -129,12 +144,23 @@ impl Client {
         Ok(())
     }
     pub fn require_slot_idle(&mut self) -> Result<()> {
-        if !self.reader_mode()? {
+        // Lite has no reader mode. Only an explicit Lite model reply permits
+        // off-field slot transfers in tag mode. Ultra must still stop first.
+        if !self.reader_mode()? && self.slot_command(DEVICE_MODEL, &[])? != [1] {
             return Err("Stop emulation first: slot stop".into());
         }
         Ok(())
     }
+    pub fn backup_slots(&mut self) -> Result<Vec<Slot>> {
+        self.require_slot_snapshot()?;
+        if !self.capabilities.contains(&SLOT_NAME_CHECKED) {
+            return Err("Full backup requires checked nickname reads (command 1045)".into());
+        }
+        self.slots()
+    }
+
     pub fn slots(&mut self) -> Result<Vec<Slot>> {
+        let checked = self.capabilities.contains(&SLOT_NAME_CHECKED);
         let types = self.slot_command(GET_SLOT_INFO, &[])?;
         let enabled = self.slot_command(GET_SLOT_ENABLED, &[])?;
         if types.len() != 32 || enabled.len() != 16 || enabled.iter().any(|v| *v > 1) {
@@ -146,16 +172,26 @@ impl Client {
                 let tag_type =
                     u16::from_be_bytes([types[i * 4 + offset * 2], types[i * 4 + offset * 2 + 1]]);
                 let (status, bytes) = self.request(
-                    GET_SLOT_NAME,
+                    if checked {
+                        SLOT_NAME_CHECKED
+                    } else {
+                        GET_SLOT_NAME
+                    },
                     &[i as u8, sense.code()],
                     Duration::from_secs(3),
                 )?;
                 let name = match status {
                     0x68 | 0 => String::from_utf8(bytes)?,
-                    0x71 => String::new(),
+                    0x71 if !checked => String::new(),
+                    0x71 => {
+                        return Err(
+                            format!("Failed to read slot {} {sense:?} nickname", i + 1).into()
+                        );
+                    }
                     _ => return Err(crate::DeviceError(status).into()),
                 };
                 Ok(SlotSide {
+                    legacy_empty_name: !checked && status != 0x71 && name.is_empty(),
                     tag_type,
                     enabled: enabled[i * 2 + offset] != 0,
                     name,
@@ -203,20 +239,50 @@ impl Client {
         })
     }
 
+    /// Legacy nickname reads can prove occupancy, but never vacancy.
+    pub fn slot_vacant(&mut self, number: u8, sense: Sense) -> Result<Option<bool>> {
+        let index = slot_index(number)?;
+        if !self.capabilities.contains(&SLOT_CLEAR_CHECKED) {
+            // Only 1008 distinguishes a readable zero-length record from
+            // absence. Its 0x71 also covers read failures, so remains unknown.
+            let (status, _) = self.request(
+                GET_SLOT_NAME,
+                &[index, sense.code()],
+                Duration::from_secs(3),
+            )?;
+            return match status {
+                0x68 | 0 => Ok(Some(false)),
+                0x71 => Ok(None),
+                _ => Err(crate::DeviceError(status).into()),
+            };
+        }
+        match self
+            .slot_command(SLOT_CLEAR_CHECKED, &[index, sense.code(), 0])?
+            .as_slice()
+        {
+            [0] => Ok(Some(false)),
+            [1] => Ok(Some(true)),
+            _ => Err("Invalid slot vacancy reply".into()),
+        }
+    }
+
     pub fn clear_slot(&mut self, number: u8, sense: Sense) -> Result<()> {
         let index = slot_index(number)?;
         self.require_slot_commands(&[
-            CLEAR_SLOT,
-            SAVE_SLOTS,
+            SLOT_CLEAR_CHECKED,
+            SLOT_NAME_CHECKED,
             GET_MODE,
             GET_SLOT_INFO,
             GET_SLOT_ENABLED,
-            GET_SLOT_NAME,
         ])?;
         self.require_slot_idle()?;
-        self.mutate(CLEAR_SLOT, &[index, sense.code()])?;
-        self.store_slots()?;
-        if self.slots()?[index as usize].side(sense).tag_type != 0 {
+        self.mutate(SLOT_CLEAR_CHECKED, &[index, sense.code(), 1])?;
+        if self.slot_vacant(number, sense)? != Some(true) {
+            return Err("Slot clear could not verify dump and nickname absence".into());
+        }
+        let slots = self.slots()?;
+        let side = slots[index as usize].side(sense);
+        if side.tag_type != 0 || side.enabled || !side.name.is_empty() {
             return Err("Slot clear verification failed".into());
         }
         Ok(())

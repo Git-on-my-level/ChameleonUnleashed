@@ -1,3 +1,5 @@
+static _Bool config_trusted = 1;
+static _Bool slot_clear_pending(void) { return 0; }
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -23,7 +25,8 @@ typedef unsigned ret_code_t;
 #define m_app_sleep_timer 2
 
 static tag_slot_config_t slotConfig;
-static bool slot_sense_held, slot_sense_requested[3];
+static tag_specific_type_t pending_type[TAG_MAX_SLOT_NUM][3];
+static bool slot_sense_held, slot_sense_requested[3], load_failed[3];
 static bool sensing_14a, sensing_15, sensing_st25, sensing_lf, sleep_armed, timer_armed;
 static bool g_is_ble_connected, m_is_field_on;
 bool g_is_tag_emulating, g_usb_led_marquee_enable;
@@ -191,6 +194,14 @@ int main(void) {
         for (unsigned exit = 0; exit < 4; exit++)
             for (unsigned enabled = 0; enabled < 2; enabled++)
                 exercise_slot(types[type], enabled, exit);
+    pending_type[slotConfig.active_slot][TAG_SENSE_HF] = TAG_TYPE_NTAG_213;
+    tag_emulation_web_link_start();
+    assert(!tag_emulation_web_link_active());
+    pending_type[slotConfig.active_slot][TAG_SENSE_HF] = TAG_TYPE_UNDEFINED;
+    load_failed[TAG_SENSE_HF] = true;
+    tag_emulation_web_link_start();
+    assert(!tag_emulation_web_link_active());
+    load_failed[TAG_SENSE_HF] = false;
     g_is_ble_connected = true;
     tag_emulation_web_link_start();
     assert(!tag_emulation_web_link_active());

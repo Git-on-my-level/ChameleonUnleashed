@@ -53,11 +53,12 @@
 NRF_LOG_MODULE_REGISTER();
 
 
-static void change_slot_auto(uint8_t slot_new) {
+static bool change_slot_auto(uint8_t slot_new) {
     uint8_t slot_now = tag_emulation_get_slot();
     device_mode_t mode = get_device_mode();
-    tag_emulation_change_slot(slot_new, mode != DEVICE_MODE_READER);
+    if (!tag_emulation_change_slot(slot_new, mode != DEVICE_MODE_READER)) return false;
     apply_slot_change(slot_now, slot_new);
+    return true;
 }
 
 static data_frame_tx_t *cmd_processor_get_app_version(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
@@ -107,6 +108,27 @@ static data_frame_tx_t *cmd_processor_get_device_mode(uint16_t cmd, uint16_t sta
     return data_frame_make(cmd, STATUS_SUCCESS, sizeof(resp_data), &resp_data);
 }
 
+static data_frame_tx_t *cmd_processor_slot_clear_checked(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
+#if defined(PROJECT_CHAMELEON_ULTRA)
+    if (length == 3 && data[2] && get_device_mode() != DEVICE_MODE_READER)
+        return data_frame_make(cmd, STATUS_DEVICE_MODE_ERROR, 0, NULL);
+#endif
+    uint8_t vacant;
+    uint16_t size;
+    status = slot_clear_request(data, length, &vacant, &size);
+    return data_frame_make(cmd, status, size, &vacant);
+}
+
+static data_frame_tx_t *cmd_processor_slot_restore(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
+#if defined(PROJECT_CHAMELEON_ULTRA)
+    if (get_device_mode() != DEVICE_MODE_READER) return data_frame_make(cmd, STATUS_DEVICE_MODE_ERROR, 0, NULL);
+#endif
+    uint8_t output[4];
+    uint16_t size;
+    status = slot_restore_request(data, length, output, &size);
+    return data_frame_make(cmd, status, size, output);
+}
+
 static data_frame_tx_t *cmd_processor_slot_snapshot(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
     uint8_t output[512];
     uint16_t size;
@@ -119,6 +141,11 @@ static data_frame_tx_t *cmd_processor_enter_bootloader(uint16_t cmd, uint16_t st
 #define BOOTLOADER_DFU_GPREGRET_MASK            (0xB0)
 #define BOOTLOADER_DFU_START_BIT_MASK           (0x01)
 #define BOOTLOADER_DFU_START    (BOOTLOADER_DFU_GPREGRET_MASK |         BOOTLOADER_DFU_START_BIT_MASK)
+    tag_emulation_sense_hold(true);
+    if (!tag_emulation_save()) {
+        tag_emulation_sense_hold(false);
+        return data_frame_make(cmd, STATUS_FLASH_WRITE_FAIL, 0, NULL);
+    }
     APP_ERROR_CHECK(sd_power_gpregret_clr(0, 0xffffffff));
     APP_ERROR_CHECK(sd_power_gpregret_set(0, BOOTLOADER_DFU_START));
     nrf_pwr_mgmt_shutdown(NRF_PWR_MGMT_SHUTDOWN_GOTO_DFU);
@@ -1145,11 +1172,12 @@ static data_frame_tx_t *cmd_processor_set_active_slot(uint16_t cmd, uint16_t sta
     if (length != 1 || data[0] >= TAG_MAX_SLOT_NUM) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
-    change_slot_auto(data[0]);
+    if (!change_slot_auto(data[0])) return data_frame_make(cmd, STATUS_FLASH_WRITE_FAIL, 0, NULL);
     return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
 }
 
 static data_frame_tx_t *cmd_processor_set_slot_tag_type(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
+    if (!tag_emulation_config_trusted()) return data_frame_make(cmd, STATUS_FLASH_READ_FAIL, 0, NULL);
     typedef struct {
         uint8_t num_slot;
         uint16_t tag_type;
@@ -1163,7 +1191,8 @@ static data_frame_tx_t *cmd_processor_set_slot_tag_type(uint16_t cmd, uint16_t s
     if (payload->num_slot >= TAG_MAX_SLOT_NUM || !is_tag_specific_type_valid(tag_type)) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
-    tag_emulation_change_type(payload->num_slot, tag_type);
+    if (!tag_emulation_change_type(payload->num_slot, tag_type))
+        return data_frame_make(cmd, STATUS_FLASH_READ_FAIL, 0, NULL);
     return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
 }
 
@@ -1179,8 +1208,8 @@ static data_frame_tx_t *cmd_processor_delete_slot_sense_type(uint16_t cmd, uint1
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
 
-    tag_emulation_delete_data(payload->num_slot, payload->sense_type);
-    return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
+    bool deleted = tag_emulation_delete_data(payload->num_slot, payload->sense_type);
+    return data_frame_make(cmd, deleted ? STATUS_SUCCESS : STATUS_FLASH_WRITE_FAIL, 0, NULL);
 }
 
 static data_frame_tx_t *cmd_processor_set_slot_data_default(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
@@ -1197,7 +1226,7 @@ static data_frame_tx_t *cmd_processor_set_slot_data_default(uint16_t cmd, uint16
     if (payload->num_slot >= TAG_MAX_SLOT_NUM || !is_tag_specific_type_valid(tag_type)) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
-    status = tag_emulation_factory_data(payload->num_slot, tag_type) ? STATUS_SUCCESS : STATUS_NOT_IMPLEMENTED;
+    status = tag_emulation_factory_data(payload->num_slot, tag_type) ? STATUS_SUCCESS : STATUS_FLASH_WRITE_FAIL;
     return data_frame_make(cmd, status, 0, NULL);
 }
 
@@ -1237,6 +1266,7 @@ static data_frame_tx_t *cmd_processor_picopass_image(uint16_t cmd, uint16_t stat
 #endif
 
 static data_frame_tx_t *cmd_processor_set_slot_enable(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
+    if (!tag_emulation_config_trusted()) return data_frame_make(cmd, STATUS_FLASH_READ_FAIL, 0, NULL);
     typedef struct {
         uint8_t slot_index;
         uint8_t sense_type;
@@ -1261,23 +1291,25 @@ static data_frame_tx_t *cmd_processor_set_slot_enable(uint16_t cmd, uint16_t sta
         if (slot_prev == slot_now) {
             set_slot_light_color(RGB_MAGENTA);
         } else {
-            change_slot_auto(slot_prev);
+            if (!change_slot_auto(slot_prev)) return data_frame_make(cmd, STATUS_FLASH_WRITE_FAIL, 0, NULL);
         }
     }
     return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
 }
 
 static data_frame_tx_t *cmd_processor_slot_data_config_save(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
-    tag_emulation_save();
+    if (!tag_emulation_save()) return data_frame_make(cmd, STATUS_FLASH_WRITE_FAIL, 0, NULL);
     return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
 }
 
 static data_frame_tx_t *cmd_processor_get_active_slot(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
+    if (!tag_emulation_config_trusted()) return data_frame_make(cmd, STATUS_FLASH_READ_FAIL, 0, NULL);
     uint8_t slot = tag_emulation_get_slot();
     return data_frame_make(cmd, STATUS_SUCCESS, 1, &slot);
 }
 
 static data_frame_tx_t *cmd_processor_get_slot_info(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
+    if (!tag_emulation_config_trusted()) return data_frame_make(cmd, STATUS_FLASH_READ_FAIL, 0, NULL);
     struct {
         uint16_t hf_tag_type;
         uint16_t lf_tag_type;
@@ -1296,7 +1328,7 @@ static data_frame_tx_t *cmd_processor_get_slot_info(uint16_t cmd, uint16_t statu
 static data_frame_tx_t *cmd_processor_wipe_fds(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
     bool success = fds_wipe();
     status = success ? STATUS_SUCCESS : STATUS_FLASH_WRITE_FAIL;
-    delayed_reset(50);
+    if (success) delayed_reset(50);
     return data_frame_make(cmd, status, 0, NULL);
 }
 
@@ -1706,7 +1738,8 @@ static data_frame_tx_t *cmd_processor_hf14a_get_anti_coll_data(uint16_t cmd, uin
 
     // uidlen[1]|uid[uidlen]|atqa[2]|sak[1]|atslen[1]|ats[atslen]
     // dynamic length, so no struct
-    uint8_t payload[1 + *info->size + 2 + 1 + 1 + 254];
+    if (info->ats->length > NFC_TAG_14A_ATS_MAX) return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
+    uint8_t payload[1 + *info->size + 2 + 1 + 1 + NFC_TAG_14A_ATS_MAX];
     uint16_t offset = 0;
     payload[offset++] = *info->size;
     memcpy(&payload[offset], info->uid, *info->size);
@@ -1968,7 +2001,9 @@ static data_frame_tx_t *cmd_processor_hf14a_set_anti_coll_data(uint16_t cmd, uin
             (length < 1 + data[0] + 2 + 1 + 1 + data[1 + data[0] + 2 + 1])) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
+    if (data[4 + data[0]] > NFC_TAG_14A_ATS_MAX) return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     nfc_tag_14a_coll_res_reference_t *info = get_coll_res_data(true);
+    if (!info) return data_frame_make(cmd, STATUS_INVALID_SLOT_TYPE, 0, NULL);
 
     uint16_t offset = 0;
     *(info->size) = (nfc_tag_14a_uid_size)data[offset];
@@ -1987,6 +2022,7 @@ static data_frame_tx_t *cmd_processor_hf14a_set_anti_coll_data(uint16_t cmd, uin
 }
 
 static data_frame_tx_t *cmd_processor_set_slot_tag_nick(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
+    if (!tag_emulation_config_trusted()) return data_frame_make(cmd, STATUS_FLASH_READ_FAIL, 0, NULL);
     if (length < 3 || length > 34) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
@@ -2023,14 +2059,18 @@ static data_frame_tx_t *cmd_processor_get_slot_tag_nick(uint16_t cmd, uint16_t s
     }
     get_fds_map_by_slot_sense_type_for_nick(slot, sense_type, &map_info);
     uint16_t buffer_length = sizeof(buffer);
-    bool ret = fds_read_sync(map_info.id, map_info.key, &buffer_length, buffer);
-    if (!ret) {
+    if (!tag_emulation_config_trusted()) return data_frame_make(cmd, STATUS_FLASH_READ_FAIL, 0, NULL);
+    uint32_t result = fds_read_result(map_info.id, map_info.key, &buffer_length, buffer);
+    // Legacy 1008 reported absence as 0x71. Only 1045 promises checked absence.
+    if (cmd == DATA_CMD_SLOT_NAME_CHECKED && result == FDS_ERR_NOT_FOUND)
+        return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
+    if (result != NRF_SUCCESS || !buffer_length || buffer[0] > 32 || buffer[0] >= buffer_length)
         return data_frame_make(cmd, STATUS_FLASH_READ_FAIL, 0, NULL);
-    }
     return data_frame_make(cmd, STATUS_SUCCESS, buffer[0], &buffer[1]);
 }
 
 static data_frame_tx_t *cmd_processor_get_all_slot_nicks(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
+    if (!tag_emulation_config_trusted()) return data_frame_make(cmd, STATUS_FLASH_READ_FAIL, 0, NULL);
     uint8_t response_buffer[TAG_MAX_SLOT_NUM * 2 * 37]; // Max possible size: 8 slots * 2 sense types * (1 byte length + 36 bytes nick)
     uint16_t response_length = 0;
 
@@ -2070,6 +2110,7 @@ static data_frame_tx_t *cmd_processor_get_all_slot_nicks(uint16_t cmd, uint16_t 
 }
 
 static data_frame_tx_t *cmd_processor_delete_slot_tag_nick(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
+    if (!tag_emulation_config_trusted()) return data_frame_make(cmd, STATUS_FLASH_READ_FAIL, 0, NULL);
     if (length != 2) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
@@ -2081,7 +2122,7 @@ static data_frame_tx_t *cmd_processor_delete_slot_tag_nick(uint16_t cmd, uint16_
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
     get_fds_map_by_slot_sense_type_for_nick(slot, sense_type, &map_info);
-    bool ret = fds_delete_sync(map_info.id, map_info.key);
+    bool ret = fds_delete_existing(map_info.id, map_info.key);
     if (!ret) {
         return data_frame_make(cmd, STATUS_FLASH_WRITE_FAIL, 0, NULL);
     }
@@ -2177,6 +2218,7 @@ static data_frame_tx_t *cmd_processor_mf1_set_field_off_do_reset(uint16_t cmd, u
 }
 
 static data_frame_tx_t *cmd_processor_get_enabled_slots(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
+    if (!tag_emulation_config_trusted()) return data_frame_make(cmd, STATUS_FLASH_READ_FAIL, 0, NULL);
     struct {
         uint8_t enabled_hf;
         uint8_t enabled_lf;
@@ -2691,17 +2733,8 @@ static data_frame_tx_t *cmd_processor_hf14a_sniff(uint16_t cmd, uint16_t status,
         }
     }
 
-    /* Reload active slot data before sniffing.
-     * The NFCT anti-collision response is built from m_tag_information which
-     * points into the shared tag data buffer. After a slot switch the buffer
-     * may still contain the previous slot's UID if the FDS async load has not
-     * completed. A forced reload here ensures the correct UID is presented
-     * during the sniff session.
-     * A short settle delay follows to allow the reload to complete before
-     * the first field detection can trigger the anti-collision path. */
-    tag_emulation_load_data();
-    bsp_delay_ms(100);
-
+    // Selection already loads synchronously. Reloading here would discard
+    // unsaved RAM and could read a dump awaiting clear rollback.
     /* Install sniff callback into the already-running tag emulation stack.
      * Do NOT call tag_mode_enter() or sense_switch() here — those reinit
      * NFCT and wipe the anti-collision data, breaking the emulation.
@@ -2777,6 +2810,7 @@ static data_frame_tx_t *cmd_processor_hf14a_4_apdu_send(uint16_t cmd, uint16_t s
 static data_frame_tx_t *cmd_processor_hf14a_4_set_anti_coll(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
     if (length < 1 || !is_valid_uid_size(data[0]) ||
             length < 1 + data[0] + 2 + 1 + 1 ||
+            data[1 + data[0] + 2 + 1] > NFC_TAG_14A_ATS_MAX ||
             length < 1 + data[0] + 2 + 1 + 1 + data[1 + data[0] + 2 + 1]) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
@@ -3412,6 +3446,9 @@ static cmd_data_map_t m_data_cmd_map[] = {
     {    DATA_CMD_GET_ANIMATION_MODE,           NULL,                        cmd_processor_get_animation_mode,            NULL                   },
     {    DATA_CMD_GET_GIT_VERSION,              NULL,                        cmd_processor_get_git_version,               NULL                   },
     {    DATA_CMD_GET_ACTIVE_SLOT,              NULL,                        cmd_processor_get_active_slot,               NULL                   },
+    {    DATA_CMD_SLOT_CLEAR_CHECKED,           NULL,                        cmd_processor_slot_clear_checked,            NULL                   },
+    {    DATA_CMD_SLOT_NAME_CHECKED,            NULL,                        cmd_processor_get_slot_tag_nick,             NULL                   },
+    {    DATA_CMD_SLOT_RESTORE,                 NULL,                        cmd_processor_slot_restore,                  NULL                   },
     {    DATA_CMD_SLOT_SNAPSHOT,                NULL,                        cmd_processor_slot_snapshot,                 NULL                   },
     {    DATA_CMD_GET_SLOT_INFO,                NULL,                        cmd_processor_get_slot_info,                 NULL                   },
     {    DATA_CMD_WIPE_FDS,                     NULL,                        cmd_processor_wipe_fds,                      NULL                   },
@@ -3619,7 +3656,7 @@ static cmd_data_map_t m_data_cmd_map[] = {
     {    DATA_CMD_HF14A_4_STATIC_RESP,            NULL,                        cmd_processor_hf14a_4_static_resp,           NULL                   },
     {    DATA_CMD_HF14A_4_READER_APDU,            before_hf_reader_run,        cmd_processor_hf14a_4_reader_apdu,           NULL                   },
     {    DATA_CMD_HF14A_4_EMV_SCAN,               before_hf_reader_run,        cmd_processor_hf14a_4_emv_scan,              NULL                   },
-    {    6010,                                     NULL,                        cmd_processor_hf14a_4_debug_counters,        NULL                   },
+    {    DATA_CMD_HF14A_4_DEBUG_COUNTERS,         NULL,                        cmd_processor_hf14a_4_debug_counters,        NULL                   },
     /* HF14A scan keeping field alive */
     {    DATA_CMD_HF14A_SCAN_KEEP,                before_hf_reader_run,        cmd_processor_hf14a_scan_keep,               NULL                   },
 #endif
@@ -3674,7 +3711,95 @@ static bool rf_only_command_allowed(uint16_t cmd) {
     }
 }
 
+static bool image_family_matches(uint16_t cmd) {
+    if (cmd < DATA_CMD_MF1_WRITE_EMU_BLOCK_DATA && cmd != DATA_CMD_HF14A_SNIFF) return true;
+    tag_slot_specific_type_t types;
+    tag_emulation_get_specific_types_by_slot(tag_emulation_get_slot(), &types);
+    tag_specific_type_t hf = types.tag_hf, lf = types.tag_lf;
+    bool classic = hf >= TAG_TYPE_MIFARE_Mini && hf <= TAG_TYPE_MIFARE_4096;
+    bool type2 = hf >= TAG_TYPE_NTAG_213 && hf <= TAG_TYPE_NTAG_212;
+    switch (cmd) {
+        case DATA_CMD_EM410X_SET_EMU_ID: case DATA_CMD_EM410X_GET_EMU_ID:
+            return lf == TAG_TYPE_EM410X || lf == TAG_TYPE_EM410X_ELECTRA;
+        case DATA_CMD_HIDPROX_SET_EMU_ID: case DATA_CMD_HIDPROX_GET_EMU_ID:
+            return lf == TAG_TYPE_HID_PROX;
+        case DATA_CMD_VIKING_SET_EMU_ID: case DATA_CMD_VIKING_GET_EMU_ID:
+            return lf == TAG_TYPE_VIKING;
+        case DATA_CMD_PAC_SET_EMU_ID: case DATA_CMD_PAC_GET_EMU_ID:
+            return lf == TAG_TYPE_PAC;
+        case DATA_CMD_IOPROX_SET_EMU_ID: case DATA_CMD_IOPROX_GET_EMU_ID:
+            return lf == TAG_TYPE_IOPROX;
+        case DATA_CMD_JABLOTRON_SET_EMU_ID: case DATA_CMD_JABLOTRON_GET_EMU_ID:
+            return lf == TAG_TYPE_JABLOTRON;
+        case DATA_CMD_IDTECK_SET_EMU_ID: case DATA_CMD_IDTECK_GET_EMU_ID:
+            return lf == TAG_TYPE_IDTECK;
+        case DATA_CMD_PARADOX_SET_EMU_ID: case DATA_CMD_PARADOX_GET_EMU_ID:
+            return lf == TAG_TYPE_PARADOX;
+        case DATA_CMD_INDALA_SET_EMU_ID: case DATA_CMD_INDALA_GET_EMU_ID:
+            return lf == TAG_TYPE_INDALA;
+        case DATA_CMD_PYRAMID_SET_EMU_ID: case DATA_CMD_PYRAMID_GET_EMU_ID:
+            return lf == TAG_TYPE_FARPOINTE_PYRAMID;
+        case DATA_CMD_HF14A_4_READER_APDU: case DATA_CMD_HF14A_4_EMV_SCAN:
+            return true;
+        case DATA_CMD_HF14A_4_APDU_RECV: case DATA_CMD_HF14A_4_APDU_SEND:
+        case DATA_CMD_HF14A_4_SET_ANTI_COLL: case DATA_CMD_HF14A_4_STATIC_RESP:
+        case DATA_CMD_HF14A_4_DEBUG_COUNTERS:
+            return hf == TAG_TYPE_HF14A_4;
+        case DATA_CMD_HF14A_GET_ANTI_COLL_DATA:
+            return true; // Legacy discovery returns success with no payload for other families.
+        case DATA_CMD_HF14A_SET_ANTI_COLL_DATA:
+            return classic || type2 || hf == TAG_TYPE_HF14A_4 || hf == TAG_TYPE_SEOS;
+        case DATA_CMD_SEOS_READ_EMU_DATA: case DATA_CMD_SEOS_WRITE_EMU_DATA:
+        case DATA_CMD_SEOS_WRITE_EMU_KEYS:
+            return hf == TAG_TYPE_SEOS;
+        case DATA_CMD_HF15_GET_IMAGE: case DATA_CMD_HF15_SET_IMAGE:
+            return hf == TAG_TYPE_SLIX_L || hf == TAG_TYPE_SLIX;
+        case DATA_CMD_ST25TB_GET_SLOT_IMAGE: case DATA_CMD_ST25TB_SET_SLOT_IMAGE:
+            return hf == TAG_TYPE_ST25TB512_AT;
+        case DATA_CMD_DESFIRE_GET_IMAGE: case DATA_CMD_DESFIRE_SET_IMAGE:
+            return hf == TAG_TYPE_DESFIRE;
+        case DATA_CMD_PICOPASS_GET_IMAGE: case DATA_CMD_PICOPASS_SET_IMAGE:
+        case DATA_CMD_PICOPASS_GET_MACS:
+            return hf == TAG_TYPE_PICOPASS;
+        case DATA_CMD_HF14A_SNIFF:
+            return hf != TAG_TYPE_UNDEFINED;
+    }
+    if (cmd >= DATA_CMD_MF0_NTAG_GET_UID_MAGIC_MODE && cmd <= DATA_CMD_MF0_NTAG_GET_EMULATOR_CONFIG)
+        return type2;
+    if ((cmd >= DATA_CMD_MF1_WRITE_EMU_BLOCK_DATA && cmd <= DATA_CMD_MF1_SET_WRITE_MODE) ||
+        (cmd >= DATA_CMD_MF1_SET_FIELD_OFF_DO_RESET && cmd <= DATA_CMD_MF1_SET_PRNG_TYPE))
+        return classic;
+    // Leave unsupported IDs to the normal command map.
+    return true;
+}
+
+// Reader commands can enter tag mode in their pre/post hooks. Check before
+// either hook runs, while keeping device discovery and save/retry available.
+static uint16_t image_command_status(uint16_t cmd, uint16_t length, const uint8_t *data) {
+    if (cmd == DATA_CMD_SET_SLOT_DATA_DEFAULT) {
+        // 1005 completes 1004 even while the new side is waiting for its image.
+        if (!tag_emulation_config_trusted()) return STATUS_FLASH_READ_FAIL;
+        if (length != 3 || !data || data[0] >= TAG_MAX_SLOT_NUM) return STATUS_PAR_ERR;
+        tag_specific_type_t type = (data[1] << 8) | data[2];
+        tag_sense_type_t sense = get_sense_type_from_tag_type(type);
+        if (sense == TAG_SENSE_NO) return STATUS_PAR_ERR;
+        return tag_emulation_factory_matches(data[0], type) ? STATUS_SUCCESS : STATUS_INVALID_SLOT_TYPE;
+    }
+    // A reset after dump deletion can leave the active image quarantined.
+    // Stop emulation so 1046 can finish the clear without resuming that image.
+    if (cmd == DATA_CMD_CHANGE_DEVICE_MODE && length == 1 && data && data[0] == 1 &&
+        tag_emulation_config_trusted()) return STATUS_SUCCESS;
+    if (cmd < DATA_CMD_HF14A_SCAN && cmd != DATA_CMD_CHANGE_DEVICE_MODE) return STATUS_SUCCESS;
+    if (!tag_emulation_images_ready()) return STATUS_FLASH_READ_FAIL;
+    return image_family_matches(cmd) ? STATUS_SUCCESS : STATUS_INVALID_SLOT_TYPE;
+}
+
 void on_data_frame_received(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
+    uint16_t admission = image_command_status(cmd, length, data);
+    if (admission != STATUS_SUCCESS) {
+        auto_response_data(data_frame_make(cmd, admission, 0, NULL));
+        return;
+    }
     tag_emulation_web_link_stop();
     /* The web service owns RF/session policy. Do not run legacy pre-hooks on
      * its envelope: metadata/keepalives must not close retained RF sessions. */

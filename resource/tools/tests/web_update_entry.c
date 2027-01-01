@@ -62,16 +62,20 @@ uint32_t web_update_u32(const uint8_t *address) {
     return boot_abi.layout;
 }
 static void tag_emulation_sense_end(void) { assert(held && !critical); stops++; }
-static void tag_emulation_save(void) { assert(stops == 1 && held && !critical); saves++; }
+static unsigned fail_save;
+static bool tag_emulation_save(void) {
+    assert(!stops && held && !critical);
+    return ++saves != fail_save;
+}
 static int sd_power_gpregret_clr(unsigned index, uint32_t mask) {
-    assert(index == 0 && saves == 1); retention &= ~mask; return 0;
+    assert(index == 0 && saves == 2); retention &= ~mask; return 0;
 }
 static int sd_power_gpregret_set(unsigned index, uint32_t value) {
     assert(index == 0); retention |= value; return 0;
 }
 static void nrf_pwr_mgmt_shutdown(int action) {
     assert(action == NRF_PWR_MGMT_SHUTDOWN_RESET && retention == WEB_RECOVERY_REQUEST);
-    assert(saves == 1 && held && !critical); resets++;
+    assert(saves == 2 && held && !critical); resets++;
 }
 
 /* PRODUCTION_ENTRY */
@@ -82,7 +86,7 @@ static void reset(void) {
     memcpy(boot_abi.magic, WEB_RECOVERY_BOOT_MAGIC, sizeof(boot_abi.magic));
     boot_abi.layout = WEB_UPDATE_LAYOUT;
     valid = true;
-    requested_at = ticks = retention = 0;
+    fail_save = requested_at = ticks = retention = 0;
     verifications = pauses = stops = saves = resets = clock_reads = 0;
 }
 static unsigned request(const char *method, const char *uri, size_t size) {
@@ -133,6 +137,14 @@ int main(void) {
     assert(request("POST", "/api/update/enter", 1) == 400);
     assert(!verifications && !pauses);
 
+    for (unsigned attempt = 1; attempt <= 2; attempt++) {
+        reset();
+        fail_save = attempt;
+        assert(enter() == (attempt == 1 ? 500 : 200));
+        ticks = APP_TIMER_TICKS(WEB_UPDATE_RESTART_DELAY_MS);
+        web_update_poll();
+        assert(saves == attempt && !held && !stops && !resets && !retention && !entering);
+    }
     for (unsigned busy = 0; busy < 6; busy++) {
         reset();
         ticks = RTC_COUNTER_MASK - APP_TIMER_TICKS(WEB_UPDATE_RESTART_DELAY_MS) / 2;
@@ -152,10 +164,10 @@ int main(void) {
             case 5: inject_field = true; break;
         }
         web_update_poll();
-        assert(!stops && !saves && !resets && !held && pauses == 1);
+        assert(!stops && saves == 1 && !resets && !held && pauses == 1);
         m_is_field_on = g_is_tag_emulating = tearoff = sniff = nfca = false;
         web_update_poll();
-        assert(stops == 1 && saves == 1 && resets == 1 && pauses == 2);
+        assert(stops == 1 && saves == 2 && resets == 1 && pauses == 2);
     }
     puts("Recovery entry preserves RF exchanges and verifies only on explicit entry.");
 }

@@ -81,6 +81,21 @@ static bool st25tb_identity(const uint8_t *image) {
     return image[7] == 0xd0 && image[6] == 2 && image[5] == 0x33;
 }
 
+// Bound flash records before giving them to a loader or an inactive snapshot.
+// The active RAM buffer may be larger than the record and is checked separately.
+bool slot_record_valid(tag_specific_type_t type, const uint8_t *native, size_t length) {
+    slot_image_shape_t shape;
+    if (!slot_image_shape(type, &shape)) return true; // native loader owns other types
+    if (type == TAG_TYPE_DESFIRE) return length && length == desfire_image_size(native, length);
+    if (length != shape.native_bytes) return false;
+    if (shape.sense == TAG_SENSE_HF && shape.option_bytes) {
+        const nfc_tag_14a_coll_res_entity_t *id = (const void *)native;
+        return (id->size == 4 || id->size == 7 || id->size == 10) &&
+               id->ats.length <= NFC_TAG_14A_ATS_MAX;
+    }
+    return true;
+}
+
 /* Version 1: version, type BE16, unit bytes, memory bytes BE16, UID length,
  * ATS length, option length; then UID, ATQA in wire order, SAK (HF only),
  * ATS, explicit emulator options and memory. Native structs never cross HTTP. */
@@ -120,6 +135,7 @@ bool slot_image_encode(tag_specific_type_t type, const uint8_t *native, size_t n
     unsigned uid_size = identity ? identity->size : 0;
     if (identity && uid_size != 4 && uid_size != 7 && uid_size != 10) return false;
     unsigned ats_size = identity ? identity->ats.length : 0;
+    if (ats_size > NFC_TAG_14A_ATS_MAX) return false;
     unsigned total = 9 + (identity ? uid_size + 3 : 0) + ats_size + shape.option_bytes + shape.memory_bytes;
     if (total > capacity || total > SLOT_IMAGE_MAX_BYTES) return false;
     wire[0] = 1; write16(wire + 1, type); wire[3] = shape.unit_bytes;
@@ -189,6 +205,7 @@ bool slot_image_decode(const uint8_t *wire, size_t size, uint8_t *native,
         (shape->type == TAG_TYPE_DESFIRE || shape->type == TAG_TYPE_ST25TB512_AT || shape->type == TAG_TYPE_SLIX_L || shape->type == TAG_TYPE_SLIX || shape->type == TAG_TYPE_PICOPASS) || shape->native_bytes > capacity || wire[3] != shape->unit_bytes ||
         read16(wire + 4) != shape->memory_bytes || wire[8] != shape->option_bytes) return false;
     unsigned uid_size = wire[6], ats_size = wire[7];
+    if (ats_size > NFC_TAG_14A_ATS_MAX) return false;
     if (shape->sense == TAG_SENSE_HF ? (uid_size != 4 && uid_size != 7 && uid_size != 10) : (uid_size || ats_size)) return false;
     unsigned offset = 9 + (uid_size ? uid_size + 3 : 0) + ats_size;
     if (offset + shape->option_bytes + shape->memory_bytes != size) return false;

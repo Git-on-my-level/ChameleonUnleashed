@@ -12,6 +12,7 @@ mod device;
 pub use device::{DeviceIdentity, DeviceSettings};
 mod slot_image;
 mod slot_snapshot;
+pub use slot_snapshot::SlotRestore;
 mod slots;
 pub use command::DARKSIDE_STEP;
 pub use slots::{
@@ -100,6 +101,15 @@ pub struct Client {
 
 impl Client {
     pub fn connect(path: Option<&str>, cancelled: Arc<AtomicBool>) -> Result<Self> {
+        let (client, lite) = Self::connect_slots(path, cancelled)?;
+        if lite {
+            return Err("MIFARE reader operations require Chameleon Ultra".into());
+        }
+        Ok(client)
+    }
+
+    /// Slot transfers also work on emulation-only Lite devices.
+    pub fn connect_slots(path: Option<&str>, cancelled: Arc<AtomicBool>) -> Result<(Self, bool)> {
         let path = match path {
             Some(path) => path.to_owned(),
             None => {
@@ -137,10 +147,14 @@ impl Client {
             .chunks_exact(2)
             .map(|id| u16::from_be_bytes([id[0], id[1]]))
             .collect();
-        if client.command(DEVICE_MODEL, &[], Duration::from_secs(3))? != [0] {
-            return Err("MIFARE reader operations require Chameleon Ultra".into());
+        match client
+            .command(DEVICE_MODEL, &[], Duration::from_secs(3))?
+            .as_slice()
+        {
+            [0] => Ok((client, false)),
+            [1] => Ok((client, true)),
+            _ => Err("Unknown Chameleon model".into()),
         }
-        Ok(client)
     }
     pub fn request(
         &mut self,

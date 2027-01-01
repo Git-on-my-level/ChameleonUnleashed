@@ -1,3 +1,4 @@
+static _Bool tag_emulation_config_trusted(void) { return 1; }
 #define PROJECT_CHAMELEON_ULTRA
 #include <assert.h>
 #include <stdbool.h>
@@ -104,6 +105,11 @@ static bool fds_write_sync(uint16_t id, uint16_t key, uint16_t length, void *byt
     return true;
 }
 
+static bool fds_record_matches(uint16_t id, uint16_t key, uint16_t length, const uint8_t *bytes) {
+    assert(id == 1);
+    return !memcmp(key == TAG_SENSE_HF ? hf_flash : lf_flash, bytes, length);
+}
+
 static bool fds_read_sync(uint16_t id, uint16_t key, uint16_t *length, uint8_t *bytes) {
     assert(id == 1);
     reads++;
@@ -157,6 +163,17 @@ static tag_datas_loadcb_t get_data_loadcb_from_tag_type(tag_specific_type_t type
 
 static tag_datas_savecb_t get_data_savecb_from_tag_type(tag_specific_type_t type) {
     return type == TAG_TYPE_ST25TB512_AT ? nfc_st25tb_data_savecb : lf_save;
+}
+
+static bool transition_shadow_request(tag_datas_savecb_t save, tag_data_buffer_t *buffer, bool rollback) {
+    assert((save == nfc_st25tb_data_savecb || save == lf_save) && buffer && !rollback);
+    return false;
+}
+
+static bool load_failed[3];
+static bool slot_record_valid(tag_specific_type_t type, const uint8_t *bytes, size_t size) {
+    assert(bytes);
+    return size == (type == TAG_TYPE_ST25TB512_AT ? sizeof(hf_flash) : sizeof(lf_flash));
 }
 
 /* SLOT STORAGE */

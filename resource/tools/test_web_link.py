@@ -19,6 +19,7 @@ class WebLinkTests(unittest.TestCase):
         state = source[source.index('APP_TIMER_DEF(m_web_link_timer)'):
                        source.index('static tag_specific_type_t tag_specific_type_old2new_lf_values')]
         callbacks = '\n'.join(function(source, name) for name in (
+            'tag_emulation_config_trusted', 'tag_emulation_images_ready',
             'tag_emulation_web_link_active', 'web_link_timeout', 'web_link_end',
             'tag_emulation_web_link_stop', 'tag_emulation_web_link_start',
             'tag_emulation_web_link_poll', 'tag_emulation_sense_switch',

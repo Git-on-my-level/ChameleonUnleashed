@@ -9,7 +9,7 @@ use std::fmt::Write;
 
 pub(super) fn text(slot: &SlotImage, color: bool) -> Result<String> {
     slot.validate()?;
-    if slot.tag_type < 1000 {
+    if slot.tag_type < 1000 || slot.tag_type == 1510 {
         let mut text = String::from("\n");
         for (index, bytes) in slot.memory.chunks(16).enumerate() {
             writeln!(

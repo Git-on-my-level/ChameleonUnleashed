@@ -61,8 +61,10 @@ api_response_t web_update_application_request(const char *method, const char *ur
             return (api_response_t){409, "application/octet-stream", 0};
         /* Verify only on explicit entry, with sensing paused and IRQs enabled. */
         bool ready = web_update_bootloader_ready();
+        bool saved = ready && tag_emulation_save();
         tag_emulation_sense_hold(false);
         if (!ready) return (api_response_t){409, "application/octet-stream", 0};
+        if (!saved) return (api_response_t){500, "application/octet-stream", 0};
         if (!entering) { requested_at = app_timer_cnt_get(); entering = true; }
         return (api_response_t){200, "application/octet-stream", 0};
     }
@@ -72,9 +74,13 @@ api_response_t web_update_application_request(const char *method, const char *ur
 void web_update_poll(void) {
     if (!entering || app_timer_cnt_diff_compute(app_timer_cnt_get(), requested_at) < APP_TIMER_TICKS(WEB_UPDATE_RESTART_DELAY_MS)) return;
     if (!pause_emulation()) return;
-    /* Stop emulation and persist its latest bytes before leaving the app. */
+    // RF may have changed either side during the response delay.
+    if (!tag_emulation_save()) {
+        entering = false;
+        tag_emulation_sense_hold(false);
+        return;
+    }
     tag_emulation_sense_end();
-    tag_emulation_save();
     APP_ERROR_CHECK(sd_power_gpregret_clr(0, UINT32_MAX));
     APP_ERROR_CHECK(sd_power_gpregret_set(0, WEB_RECOVERY_REQUEST));
     nrf_pwr_mgmt_shutdown(NRF_PWR_MGMT_SHUTDOWN_RESET);

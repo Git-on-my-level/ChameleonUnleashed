@@ -53,6 +53,9 @@
 #define DATA_CMD_GET_LONG_PRESS_THRESHOLD       (1041)
 #define DATA_CMD_SET_LONG_PRESS_THRESHOLD       (1042)
 #define DATA_CMD_SLOT_SNAPSHOT                  (1043)
+#define DATA_CMD_SLOT_RESTORE                   (1044)
+#define DATA_CMD_SLOT_NAME_CHECKED              (1045)
+#define DATA_CMD_SLOT_CLEAR_CHECKED             (1046)
 
 //
 // ******************************************************************
@@ -249,6 +252,8 @@
 #define DATA_CMD_HF14A_4_STATIC_RESP            (6003)  /* add/clear static APDU response pair */
 #define DATA_CMD_HF14A_4_READER_APDU            (6004)  /* select+RATS+send APDU, keep field   */
 #define DATA_CMD_HF14A_4_EMV_SCAN               (6005)  /* full EMV scan in one call            */
+
+#define DATA_CMD_HF14A_4_DEBUG_COUNTERS         (6010)
 
 #define DATA_CMD_EM410X_SET_EMU_ID              (5000)
 #define DATA_CMD_EM410X_GET_EMU_ID              (5001)

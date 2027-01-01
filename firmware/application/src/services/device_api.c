@@ -37,11 +37,12 @@ static size_t nickname(uint8_t slot, tag_sense_type_t sense, uint8_t *output) {
     get_fds_map_by_slot_sense_type_for_nick(slot, sense, &map);
     uint8_t bytes[36] = {0};
     uint16_t size = sizeof(bytes);
-    if (!fds_read_sync(map.id, map.key, &size, bytes) || size < 1 ||
-        bytes[0] > 32 || bytes[0] + 1 > size) {
+    uint32_t result = fds_read_result(map.id, map.key, &size, bytes);
+    if (result == FDS_ERR_NOT_FOUND) {
         output[0] = 0;
         return 1;
     }
+    if (result != NRF_SUCCESS || !size || bytes[0] > 32 || bytes[0] >= size) return 0;
     memcpy(output, bytes, bytes[0] + 1);
     return bytes[0] + 1;
 }
@@ -55,10 +56,14 @@ static api_response_t slot_info(uint8_t slot, uint8_t *output, size_t capacity) 
     output[4] = is_slot_enabled(slot, TAG_SENSE_HF) |
                 (is_slot_enabled(slot, TAG_SENSE_LF) << 1);
     size_t length = 5;
-    length += nickname(slot, TAG_SENSE_HF, output + length);
-    length += nickname(slot, TAG_SENSE_LF, output + length);
+    for (unsigned sense = TAG_SENSE_HF; sense >= TAG_SENSE_LF; sense--) {
+        size_t count = nickname(slot, sense, output + length);
+        if (!count) return response(500, 0);
+        length += count;
+    }
     for (unsigned sense = TAG_SENSE_HF; sense >= TAG_SENSE_LF; sense--) {
         uint32_t revision = tag_emulation_place_revision(slot, sense);
+        if (!revision) return response(500, 0);
         for (unsigned i = 0; i < 4; i++) output[length++] = revision >> (24 - 8 * i);
     }
     return response(200, length);

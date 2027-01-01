@@ -58,6 +58,8 @@ typedef enum {
     NFC_TAG_14A_CASCADE_LEVEL_3,
 } nfc_tag_14a_cascade_level_t;
 
+// Maximum ATS length supported by activation readback. Keep the native layout.
+#define NFC_TAG_14A_ATS_MAX 254u
 // ATS packaging structure
 typedef struct {
     uint8_t data[0xFF];

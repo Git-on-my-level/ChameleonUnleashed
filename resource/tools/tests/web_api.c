@@ -61,6 +61,8 @@ api_response_t web_update_application_request(const char *method, const char *ur
         (!strcmp(method, "POST") && !strcmp(uri, "/api/update/enter"));
     return (api_response_t){found ? 200 : 404, "application/octet-stream", 0};
 }
+static bool images_ready = true;
+bool tag_emulation_images_ready(void) { return images_ready; }
 static bool serial_sniff;
 static bool release_ok = true;
 bool hf_radio_release(void) { return release_ok; }
@@ -129,6 +131,9 @@ uint16_t nfca_command(uint16_t cmd,uint16_t size,uint8_t *data,uint8_t *out,uint
 static uint8_t output[512];
 static api_response_t api(const char *uri){return api_dispatch_request("POST",uri,NULL,0,output,sizeof(output));}
 static void api_lifecycle(void){
+    images_ready = false;
+    assert(api("/api/session").status == 500 && !web_session_active());
+    images_ready = true;
     serial_sniff = true;
     assert(api("/api/session").status == 409);
     assert(api("/api/slots/session").status == 409);
@@ -145,6 +150,9 @@ static void api_lifecycle(void){
     assert(!memcmp(output,"{\"session\":1}",13));
     assert(api("/api/session").status==409);
     assert(api("/api/end?id=2").status==409 && mode==1);
+    images_ready = false;
+    assert(api("/api/command/3000?id=1").status == 500 && !operations);
+    images_ready = true;
     assert(api("/api/command/2027?id=1").status==200 && output[2]==42);
     operations=0;
     assert(api("/api/command/2000?id=1").status==200 && output[0]==0 && output[2]==42 && operations==1);

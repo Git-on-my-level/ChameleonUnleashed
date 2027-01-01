@@ -1,4 +1,6 @@
 #include "tag_emulation.h"
+#include "slot_api.h"
+#include "slot_image.h"
 #include "app_util_platform.h"
 
 #include "crc_utils.h"
@@ -47,6 +49,12 @@ NRF_LOG_MODULE_REGISTER();
 // Is the logo in the analog card?
 bool g_is_tag_emulating = false;
 static bool slot_sense_held, slot_sense_requested[3];
+// A failed boot/reload or rollback must never publish the old shared bytes.
+// A failed legacy reload can retain a dirty, previously valid live image.
+// Bind that copy again before saving it instead of re-reading stale flash.
+static enum { LOAD_OK, LOAD_RETRY_FLASH, LOAD_RETRY_RAM } load_failed[3];
+// Only the legacy 1005 handler consumes this intent. Never serialize it.
+static tag_specific_type_t pending_type[TAG_MAX_SLOT_NUM][3];
 
 APP_TIMER_DEF(m_web_link_timer);
 static volatile bool web_link_active, web_link_expired;
@@ -109,7 +117,11 @@ static tag_data_buffer_t m_tag_data_hf = {sizeof(m_tag_data_buffer_hf), m_tag_da
 /**
  * Eight card slots, each card slot has its own unique configuration
  */
-static tag_slot_config_t slotConfig ALIGN_U32 = {
+static bool config_trusted;
+static bool boot_recovery_pending;
+static bool initializing_default;
+static tag_slot_config_t slotConfig ALIGN_U32;
+static const tag_slot_config_t factory_config = {
     // Configure activated card slot, default activation of the 0th card slot (the first card)
     .version = TAG_SLOT_CONFIG_CURRENT_VERSION,
     .active_slot = 0,
@@ -126,8 +138,6 @@ static tag_slot_config_t slotConfig ALIGN_U32 = {
         { .enabled_hf = false, .enabled_lf = false, .tag_hf = TAG_TYPE_UNDEFINED,   .tag_lf = TAG_TYPE_UNDEFINED, },  // 8
     },
 };
-// The card slot configuration unique CRC, once the slot configuration changes, can be checked by CRC
-static uint16_t m_slot_config_crc;
 
 // ********************** Specific parameter ends **********************
 
@@ -177,8 +187,10 @@ static tag_base_handler_map_t tag_base_map[] = {
 #endif
 };
 
-static void tag_emulation_load_config(void);
-static void tag_emulation_save_config(void);
+static bool tag_emulation_load_config(void);
+static bool tag_emulation_save_config(void);
+static bool write_slot_config(const tag_slot_config_t *config);
+static bool store_slot_config(const tag_slot_config_t *config);
 static bool sync_snapshot_buffer(tag_specific_type_t type, tag_data_buffer_t *buffer);
 
 /**
@@ -226,7 +238,7 @@ bool tag_emulation_web_link_stop(void) {
 }
 
 void tag_emulation_web_link_start(void) {
-    if (g_is_ble_connected || slot_sense_held || web_link_active) return;
+    if (g_is_ble_connected || slot_sense_held || web_link_active || !tag_emulation_images_ready()) return;
     tag_mode_enter();
     tag_emulation_sense_end();
     if (!sync_snapshot_buffer(slotConfig.slots[tag_emulation_get_slot()].tag_hf, &m_tag_data_hf)) {
@@ -325,6 +337,7 @@ tag_data_buffer_t *get_buffer_by_tag_type(tag_specific_type_t type) {
  * Load data from memory to the emulated card data.
  */
 bool tag_emulation_load_by_buffer(tag_specific_type_t tag_type, bool update_crc) {
+    if (!tag_emulation_config_trusted()) return false;
 #if defined(PROJECT_CHAMELEON_ULTRA)
     if (tag_type == TAG_TYPE_SLIX_L || tag_type == TAG_TYPE_SLIX || tag_type == TAG_TYPE_PICOPASS) nfc_tag_15_prepare_load();
 #endif
@@ -349,15 +362,15 @@ bool tag_emulation_load_by_buffer(tag_specific_type_t tag_type, bool update_crc)
     if (update_crc) {
         // afterReadingIsCompleted,WeCanSaveACrcOfTheCurrentDataWhenItIsStoredLater,ItCanBeUsedAsAReferenceForChangesComparison
         calc_14a_crc_lut(buffer->buffer, length, (uint8_t *)buffer->crc);
-        return true;
     }
-    return false;
+    return true;
 }
 
 /**
  * Load card data based on tag type.
  */
 static bool load_data_by_tag_type(uint8_t slot, tag_specific_type_t tag_type) {
+    if (!tag_emulation_config_trusted()) return false;
     if (tag_type == TAG_TYPE_UNDEFINED) return true;
 #if defined(PROJECT_CHAMELEON_ULTRA)
     if (tag_type == TAG_TYPE_ST25TB512_AT) st25tb_unload();
@@ -369,7 +382,8 @@ static bool load_data_by_tag_type(uint8_t slot, tag_specific_type_t tag_type) {
     fds_slot_record_map_t map;
     get_fds_map_by_slot_sense_type_for_dump(slot, get_sense_type_from_tag_type(tag_type), &map);
     tag_data_buffer_t image = *buffer;
-    if (!fds_read_sync(map.id, map.key, &image.length, image.buffer)) return false;
+    if (!fds_read_sync(map.id, map.key, &image.length, image.buffer) ||
+            !slot_record_valid(tag_type, image.buffer, image.length)) return false;
     if (tag_type == TAG_TYPE_ST25TB512_AT && image.length != 80) return false;
 #if defined(PROJECT_CHAMELEON_ULTRA)
     if (tag_type == TAG_TYPE_SLIX_L && image.length != NFCV_IMAGE_SIZE(NFCV_SLIX_L_BLOCKS)) return false;
@@ -381,6 +395,50 @@ static bool load_data_by_tag_type(uint8_t slot, tag_specific_type_t tag_type) {
     if (length <= 0 || length > image.length) return false;
     memset(image.buffer + length, 0, buffer->length - length);
     calc_14a_crc_lut(image.buffer, length, (uint8_t *)image.crc);
+    return true;
+}
+
+// Load a freshly initialized side before publishing its type. A failed
+// factory read must never expose the previous slot's shared RAM contents.
+bool tag_emulation_load_clone(uint8_t slot, tag_specific_type_t type) {
+    if (!tag_emulation_config_trusted()) return false;
+    if (slot != tag_emulation_get_slot()) return false;
+    tag_sense_type_t sense = get_sense_type_from_tag_type(type);
+    if (sense == TAG_SENSE_NO ||
+            (sense == TAG_SENSE_HF ? slotConfig.slots[slot].tag_hf : slotConfig.slots[slot].tag_lf) != TAG_TYPE_UNDEFINED ||
+            !load_data_by_tag_type(slot, type)) return false;
+    if (sense == TAG_SENSE_HF) slotConfig.slots[slot].tag_hf = type;
+    else slotConfig.slots[slot].tag_lf = type;
+    load_failed[sense] = false;
+    tag_emulation_slot_set_enable(slot, sense, true);
+    return true;
+}
+
+bool tag_emulation_verify_clone(tag_sense_type_t sense) {
+    uint8_t slot = tag_emulation_get_slot();
+    tag_specific_type_t type = sense == TAG_SENSE_HF ? slotConfig.slots[slot].tag_hf : slotConfig.slots[slot].tag_lf;
+    tag_data_buffer_t *buffer = get_buffer_by_tag_type(type);
+    tag_datas_savecb_t save = get_data_savecb_from_tag_type(type);
+    if (!buffer || !save) return false;
+    int length = save(type, buffer);
+    fds_slot_record_map_t map;
+    get_fds_map_by_slot_sense_type_for_dump(slot, sense, &map);
+    return length > 0 && length <= buffer->length && fds_record_matches(map.id, map.key, length, buffer->buffer);
+}
+
+// A pending request is stored as SHADOW. Roll it back if persistence fails.
+static bool transition_shadow_request(tag_datas_savecb_t save, tag_data_buffer_t *buffer, bool rollback) {
+    if (save == nfc_tag_mf1_data_savecb) {
+        nfc_tag_mf1_information_t *image = (void *)buffer->buffer;
+        if (!rollback && image->config.mode_block_write != NFC_TAG_MF1_WRITE_SHADOW_REQ) return false;
+        image->config.mode_block_write = rollback ? NFC_TAG_MF1_WRITE_SHADOW_REQ : NFC_TAG_MF1_WRITE_SHADOW;
+    } else if (save == nfc_tag_mf0_ntag_data_savecb) {
+        nfc_tag_mf0_ntag_information_t *image = (void *)buffer->buffer;
+        if (!rollback && image->config.mode_block_write != NFC_TAG_MF0_NTAG_WRITE_SHADOW_REQ) return false;
+        image->config.mode_block_write = rollback ? NFC_TAG_MF0_NTAG_WRITE_SHADOW_REQ : NFC_TAG_MF0_NTAG_WRITE_SHADOW;
+    } else {
+        return false;
+    }
     return true;
 }
 
@@ -408,7 +466,8 @@ static bool save_data_by_tag_type(uint8_t slot, tag_specific_type_t tag_type) {
 
     data_byte_length = fn_savecb(tag_type, buffer);
     // Make sure to save data, we can judge whether the data has changed through CRC
-    if (data_byte_length <= 0) {
+    if (data_byte_length < 0) return false;
+    if (data_byte_length == 0) {
         NRF_LOG_INFO("Tag type %d data no save.", tag_type);
         return true;
     }
@@ -417,22 +476,23 @@ static bool save_data_by_tag_type(uint8_t slot, tag_specific_type_t tag_type) {
         NRF_LOG_ERROR("Tag data save length overflow.", tag_type);
         return false;
     }
+    // A pending request must reach flash even if its final CRC matches.
+    bool pending = transition_shadow_request(fn_savecb, buffer, false);
     uint16_t crc;
     calc_14a_crc_lut(buffer->buffer, data_byte_length, (uint8_t *)&crc);
-    // Determine whether the data has changed
-    if (crc == *buffer->crc) {
-        NRF_LOG_INFO("Tag slot data no change, length = %d", data_byte_length);
-        return true;
-    }
     tag_sense_type_t sense_type = get_sense_type_from_tag_type(tag_type);
     // Get the special card slot FDS record information
     fds_slot_record_map_t map_info;
     get_fds_map_by_slot_sense_type_for_dump(slot, sense_type, &map_info);
-    // Call the blocked FDS to write the function, and write the data of the specified field type of the card slot into the Flash
-    bool ret = fds_write_sync(map_info.id, map_info.key, data_byte_length, buffer->buffer);
+    // A rollback may have restored the original CRC after its record was deleted.
+    if (!pending && crc == *buffer->crc &&
+            fds_record_matches(map_info.id, map_info.key, data_byte_length, buffer->buffer)) return true;
+    bool ret = fds_write_sync(map_info.id, map_info.key, data_byte_length, buffer->buffer) &&
+               fds_record_matches(map_info.id, map_info.key, data_byte_length, buffer->buffer);
     if (ret) {
         NRF_LOG_INFO("Save tag slot data success.");
     } else {
+        if (pending) transition_shadow_request(fn_savecb, buffer, true);
         NRF_LOG_ERROR("Save tag slot data error.");
     }
     // After the preservation is completed, the CRC of the BUFFER in the corresponding memory
@@ -440,37 +500,65 @@ static bool save_data_by_tag_type(uint8_t slot, tag_specific_type_t tag_type) {
     return ret;
 }
 
-/**
- * Delete data according to the type
- */
-static void delete_data_by_tag_type(uint8_t slot, tag_sense_type_t sense_type) {
-    if (sense_type == TAG_SENSE_NO) {
-        return;
-    }
-    fds_slot_record_map_t map_info;
-    get_fds_map_by_slot_sense_type_for_dump(slot, sense_type, &map_info);
-    int count = fds_delete_sync(map_info.id, map_info.key);
-    NRF_LOG_INFO("Slot %d delete sense type %d data, record count: %d", slot, sense_type, count);
-}
-
-/**
- * Load the emulation card data data. Note that loading is just data operation,
- * Start the analog card, please call tag_emulation_sense_run function, otherwise you will not sensor the field event
- */
-void tag_emulation_load_data(void) {
+bool tag_emulation_load_data(void) {
+    if (!tag_emulation_config_trusted()) return false;
     uint8_t slot = tag_emulation_get_slot();
-    load_data_by_tag_type(slot, slotConfig.slots[slot].tag_hf);
-    load_data_by_tag_type(slot, slotConfig.slots[slot].tag_lf);
+    load_failed[TAG_SENSE_HF] = !load_data_by_tag_type(slot, slotConfig.slots[slot].tag_hf);
+    load_failed[TAG_SENSE_LF] = !load_data_by_tag_type(slot, slotConfig.slots[slot].tag_lf);
+    return !load_failed[TAG_SENSE_HF] && !load_failed[TAG_SENSE_LF];
 }
 
-/**
- *Save the emulated card configuration data. At the right time, this function should be called for data preservation of data
- */
-void tag_emulation_save_data(void) {
+bool tag_emulation_images_ready(void) {
+    uint8_t slot = tag_emulation_get_slot();
+    return tag_emulation_config_trusted() && !load_failed[TAG_SENSE_HF] && !load_failed[TAG_SENSE_LF] &&
+           !pending_type[slot][TAG_SENSE_HF] && !pending_type[slot][TAG_SENSE_LF];
+}
+
+// Only a quarantined side can be reloaded here. Its peer may have live
+// changes, including shadow data that must never be replaced from flash.
+static bool save_active_side(uint8_t slot, tag_sense_type_t sense, tag_specific_type_t type) {
+    if (!load_failed[sense]) return save_data_by_tag_type(slot, type);
+    if (!tag_emulation_config_trusted()) return false;
+    if (load_failed[sense] == LOAD_RETRY_RAM) {
+        tag_data_buffer_t *buffer = get_buffer_by_tag_type(type);
+        size_t capacity;
+        uint8_t *scratch = slot_switch_scratch(&capacity);
+        if (!buffer || buffer->length > capacity) return false;
+        memcpy(scratch, buffer->buffer, buffer->length);
+        bool rebound = tag_emulation_load_by_buffer(type, false);
+        if (!rebound) memcpy(buffer->buffer, scratch, buffer->length);
+        memset(scratch, 0, buffer->length);
+        if (!rebound || !save_data_by_tag_type(slot, type)) return false;
+    } else if (!load_data_by_tag_type(slot, type)) return false;
+    load_failed[sense] = LOAD_OK;
+    if (slot_sense_requested[sense] && !slot_sense_held && get_device_mode() == DEVICE_MODE_TAG)
+        tag_emulation_sense_switch(sense, true);
+    return true;
+}
+
+static bool tag_emulation_save_data(void) {
+    // This is the recovery entry point. Resolve any failed clear before
+    // allowing a reload, but still save the unaffected live side on error.
+    if (!config_trusted) return false;
     tag_emulation_web_link_stop();
     uint8_t slot = tag_emulation_get_slot();
-    save_data_by_tag_type(slot, slotConfig.slots[slot].tag_hf);
-    save_data_by_tag_type(slot, slotConfig.slots[slot].tag_lf);
+    uint8_t blocked = slot_retry_clear(slot);
+    // An interrupted 1004/1005 sequence is never a successful save. The
+    // committed type and any prior quarantine stay authoritative.
+    bool interrupted = false;
+    for (unsigned i = 0; i < TAG_MAX_SLOT_NUM; i++) {
+        for (unsigned side = TAG_SENSE_LF; side <= TAG_SENSE_HF; side++) {
+            if (!pending_type[i][side]) continue;
+            pending_type[i][side] = TAG_TYPE_UNDEFINED;
+            interrupted = true;
+            if (slot == i && !load_failed[side] && slot_sense_requested[side] &&
+                !slot_sense_held && get_device_mode() == DEVICE_MODE_TAG)
+                tag_emulation_sense_switch(side, true);
+        }
+    }
+    bool hf = blocked != TAG_SENSE_HF && save_active_side(slot, TAG_SENSE_HF, slotConfig.slots[slot].tag_hf);
+    bool lf = blocked != TAG_SENSE_LF && save_active_side(slot, TAG_SENSE_LF, slotConfig.slots[slot].tag_lf);
+    return !interrupted && hf && lf && !slot_clear_pending();
 }
 
 /**
@@ -487,49 +575,172 @@ void tag_emulation_get_specific_types_by_slot(uint8_t slot, tag_slot_specific_ty
 /**
  * Delete the data specified by a card slot, if it is the current activated card slot data, we also need to dynamically close the emulation of this card
  */
-void tag_emulation_delete_data(uint8_t slot, tag_sense_type_t sense_type) {
-    // delete data
-    delete_data_by_tag_type(slot, sense_type);
-    // Close the corresponding card type of the corresponding card slot
-    switch (sense_type) {
-        case TAG_SENSE_HF: {
-            slotConfig.slots[slot].tag_hf = TAG_TYPE_UNDEFINED;
-            slotConfig.slots[slot].enabled_hf = false;
-        }
-        break;
-        case TAG_SENSE_LF: {
-            slotConfig.slots[slot].tag_lf = TAG_TYPE_UNDEFINED;
-            slotConfig.slots[slot].enabled_lf = false;
-        }
-        break;
-        default:
-            break;
+bool tag_emulation_delete_data(uint8_t slot, tag_sense_type_t sense) {
+    if (!tag_emulation_config_trusted()) return false;
+    if (slot >= TAG_MAX_SLOT_NUM || (sense != TAG_SENSE_HF && sense != TAG_SENSE_LF)) return false;
+    fds_slot_record_map_t map;
+    get_fds_map_by_slot_sense_type_for_dump(slot, sense, &map);
+    if (!fds_delete_sync(map.id, map.key) || fds_is_exists(map.id, map.key)) return false;
+    pending_type[slot][sense] = TAG_TYPE_UNDEFINED;
+    if (slot == tag_emulation_get_slot()) {
+        tag_emulation_sense_switch(sense, false);
+        load_failed[sense] = false;
     }
-    // If the deleted card slot data is currently activated (being emulated), we also need to make dynamic shutdown
-    if (slotConfig.active_slot == slot) {
-        tag_emulation_sense_switch(sense_type, false);
+    if (sense == TAG_SENSE_HF) {
+        slotConfig.slots[slot].tag_hf = TAG_TYPE_UNDEFINED;
+        slotConfig.slots[slot].enabled_hf = false;
+    } else {
+        slotConfig.slots[slot].tag_lf = TAG_TYPE_UNDEFINED;
+        slotConfig.slots[slot].enabled_lf = false;
     }
+    return true;
 }
 
-/**
- * Set the data of a card slot to the preset data from the factory
- */
-bool tag_emulation_factory_data(uint8_t slot, tag_specific_type_t tag_type) {
-    tag_datas_factory_t factory = get_data_factory_from_tag_type(tag_type);
-    // The process of implementing the data formatting data!
-    if (factory != NULL && factory(slot, tag_type)) {
-        // If the current data card slot number currently set is the current activated card slot, then we need to update to the memory
-        if (tag_emulation_get_slot() == slot) {
-            load_data_by_tag_type(slot, tag_type);
-#if defined(PROJECT_CHAMELEON_ULTRA)
-            if ((tag_type == TAG_TYPE_SLIX_L || tag_type == TAG_TYPE_SLIX || tag_type == TAG_TYPE_PICOPASS) &&
-                    get_device_mode() == DEVICE_MODE_TAG)
-                tag_emulation_sense_switch(TAG_SENSE_HF, true);
-#endif
-        }
-        return true;
+// Pause the committed family, retaining its sensing request across retries.
+static bool pause_slot_side(tag_sense_type_t sense) {
+    bool requested = slot_sense_requested[sense];
+    bool busy;
+    CRITICAL_REGION_ENTER();
+    busy = g_is_tag_emulating;
+    if (!busy) {
+        tag_emulation_sense_switch(sense, false);
+        slot_sense_requested[sense] = requested;
     }
-    return false;
+    CRITICAL_REGION_EXIT();
+    return !busy;
+}
+
+bool tag_emulation_factory_matches(uint8_t slot, tag_specific_type_t type) {
+    if (!tag_emulation_config_trusted() || slot >= TAG_MAX_SLOT_NUM) return false;
+    tag_sense_type_t sense = get_sense_type_from_tag_type(type);
+    if (sense == TAG_SENSE_NO) return false;
+    if (!(sense == TAG_SENSE_HF ? slotConfig.slots[slot].tag_hf : slotConfig.slots[slot].tag_lf) &&
+            !tag_emulation_side_empty(slot, sense)) return false;
+    if (pending_type[slot][sense]) return pending_type[slot][sense] == type;
+    return (sense == TAG_SENSE_HF ? slotConfig.slots[slot].tag_hf : slotConfig.slots[slot].tag_lf) == type;
+}
+
+// Configuration alone cannot establish vacancy after an interrupted write.
+static bool side_records_absent(uint8_t slot, tag_sense_type_t sense) {
+    fds_slot_record_map_t dump, nick;
+    get_fds_map_by_slot_sense_type_for_dump(slot, sense, &dump);
+    get_fds_map_by_slot_sense_type_for_nick(slot, sense, &nick);
+    return !fds_is_exists(dump.id, dump.key) && !fds_is_exists(nick.id, nick.key);
+}
+
+bool tag_emulation_side_empty(uint8_t slot, tag_sense_type_t sense) {
+    if (!tag_emulation_config_trusted() || slot >= TAG_MAX_SLOT_NUM ||
+            (sense != TAG_SENSE_HF && sense != TAG_SENSE_LF)) return false;
+    tag_specific_type_t type = sense == TAG_SENSE_HF ?
+        slotConfig.slots[slot].tag_hf : slotConfig.slots[slot].tag_lf;
+    return !type && side_records_absent(slot, sense);
+}
+
+uint8_t tag_emulation_first_empty_slot(void) {
+    for (uint8_t i = 0; i < TAG_MAX_SLOT_NUM; i++)
+        if (tag_emulation_side_empty(i, TAG_SENSE_HF) && tag_emulation_side_empty(i, TAG_SENSE_LF))
+            return i;
+    return TAG_MAX_SLOT_NUM;
+}
+
+// During initialization only a byte-for-byte factory image can be resumed.
+// The same factories use create-only writes for a new side and permit updates
+// only for an already configured side being explicitly initialized by 1005.
+bool tag_emulation_store_factory(uint8_t slot, tag_sense_type_t sense, uint16_t length, void *bytes) {
+    if (slot >= TAG_MAX_SLOT_NUM || (sense != TAG_SENSE_HF && sense != TAG_SENSE_LF)) return false;
+    if (!initializing_default) return slot_factory_store(slot, sense, length, bytes);
+    // The default factories provide word-padded, deterministic images.
+    fds_slot_record_map_t map;
+    get_fds_map_by_slot_sense_type_for_dump(slot, sense, &map);
+    length = (length + 3u) & ~3u;
+    if (fds_is_exists(map.id, map.key)) return fds_record_matches(map.id, map.key, length, bytes);
+    return fds_create_sync(map.id, map.key, length, bytes, NULL);
+}
+
+// A hardware append has its own publish step and must never consume a
+// serial client's staged type or overwrite an occupied side.
+bool tag_emulation_factory_blank(uint8_t slot, tag_specific_type_t type) {
+    if (!tag_emulation_config_trusted() || slot >= TAG_MAX_SLOT_NUM) return false;
+    tag_sense_type_t sense = get_sense_type_from_tag_type(type);
+    if (!tag_emulation_side_empty(slot, sense) || pending_type[slot][sense]) return false;
+    tag_datas_factory_t factory = get_data_factory_from_tag_type(type);
+    return factory && factory(slot, type);
+}
+
+static bool initialize_side(uint8_t slot, tag_sense_type_t sense, tag_specific_type_t type,
+                            tag_datas_factory_t factory, uint8_t *scratch, size_t capacity) {
+    if (!slot_factory_begin(slot, sense)) return false;
+    bool valid = factory(slot, type);
+    if (valid && slot == tag_emulation_get_slot()) {
+        valid = load_data_by_tag_type(slot, type);
+    } else if (valid) {
+        fds_slot_record_map_t map;
+        get_fds_map_by_slot_sense_type_for_dump(slot, sense, &map);
+        uint16_t length = capacity;
+        valid = fds_read_sync(map.id, map.key, &length, scratch) && length &&
+                slot_record_valid(type, scratch, length);
+    }
+    tag_slot_config_t candidate = slotConfig;
+    if (sense == TAG_SENSE_HF) candidate.slots[slot].tag_hf = type;
+    else candidate.slots[slot].tag_lf = type;
+    if (!valid || !write_slot_config(&candidate) || !slot_factory_finish(true)) {
+        // A failed rollback remains guarded until save or boot recovers it.
+        slot_factory_finish(false);
+        return false;
+    }
+    slotConfig = candidate;
+    return true;
+}
+
+// Keep the live image (including unsaved and shadow bytes) independent of
+// the persistent undo record. A failed loader may have modified both.
+static bool reload_active_side(uint8_t slot, tag_sense_type_t sense, tag_specific_type_t type,
+                               tag_datas_factory_t factory) {
+    tag_specific_type_t previous = sense == TAG_SENSE_HF ?
+        slotConfig.slots[slot].tag_hf : slotConfig.slots[slot].tag_lf;
+    tag_data_buffer_t *buffer = get_buffer_by_tag_type(type);
+    size_t capacity;
+    uint8_t *scratch = slot_switch_scratch(&capacity);
+    if (!buffer || buffer->length > capacity || !pause_slot_side(sense)) return false;
+    pending_type[slot][sense] = TAG_TYPE_UNDEFINED;
+    if (!factory && load_failed[sense])
+        return save_active_side(slot, sense, previous);
+    bool live = previous && load_failed[sense] != LOAD_RETRY_FLASH;
+    if (live && !load_failed[sense] && !sync_snapshot_buffer(previous, buffer)) {
+        load_failed[sense] = LOAD_RETRY_RAM;
+        return false;
+    }
+    memcpy(scratch, buffer->buffer, buffer->length);
+    uint16_t crc = *buffer->crc;
+    bool loaded = factory ? initialize_side(slot, sense, type, factory, scratch, capacity) :
+                            load_data_by_tag_type(slot, type);
+    if (!loaded) {
+        memcpy(buffer->buffer, scratch, buffer->length);
+        *buffer->crc = crc;
+        load_failed[sense] = live ? LOAD_RETRY_RAM : LOAD_RETRY_FLASH;
+        if (!previous) load_failed[sense] = LOAD_OK;
+    } else {
+        load_failed[sense] = LOAD_OK;
+        if (slot_sense_requested[sense] && get_device_mode() == DEVICE_MODE_TAG)
+            tag_emulation_sense_switch(sense, true);
+    }
+    memset(scratch, 0, capacity);
+    return loaded;
+}
+
+bool tag_emulation_factory_data(uint8_t slot, tag_specific_type_t type) {
+    if (!tag_emulation_factory_matches(slot, type)) return false;
+    slot_serial_poll();
+    tag_datas_factory_t factory = get_data_factory_from_tag_type(type);
+    if (!factory) return false;
+    tag_sense_type_t sense = get_sense_type_from_tag_type(type);
+    if (slot == tag_emulation_get_slot()) return reload_active_side(slot, sense, type, factory);
+    size_t capacity;
+    uint8_t *scratch = slot_switch_scratch(&capacity);
+    pending_type[slot][sense] = TAG_TYPE_UNDEFINED;
+    bool saved = initialize_side(slot, sense, type, factory, scratch, capacity);
+    memset(scratch, 0, capacity);
+    return saved;
 }
 
 /**
@@ -548,7 +759,8 @@ static void tag_emulation_sense_switch_all(bool enable) {
  */
 void tag_emulation_sense_switch(tag_sense_type_t type, bool enable) {
     if (type == TAG_SENSE_HF || type == TAG_SENSE_LF) slot_sense_requested[type] = enable;
-    if (slot_sense_held) enable = false;
+    if (!config_trusted || slot_sense_held || ((type == TAG_SENSE_HF || type == TAG_SENSE_LF) &&
+            (load_failed[type] || pending_type[tag_emulation_get_slot()][type]))) enable = false;
     uint8_t slot = tag_emulation_get_slot();
     // Check the parameters, not allowed to switch non -normal field
     switch (type) {
@@ -629,71 +841,112 @@ static void tag_emulation_migrate_slot_config_v0_to_v8(void) {
     }
 }
 
-static void tag_emulation_migrate_slot_config(void) {
-    switch (slotConfig.version) {
-        case 0:
-        case 1:
-        case 2:
-        case 3:
-        case 4:
-        case 5:
-        case 6:
-        case 7:
-            tag_emulation_migrate_slot_config_v0_to_v8();
-
-            /*
-             * Add new migration steps ABOVE THIS COMMENT
-             * `tag_emulation_save_config()` and `break` statements should only be used on the last migration step, all the previous steps must fall
-             * through to the next case.
-             */
-
-            tag_emulation_save_config();
-        case TAG_SLOT_CONFIG_CURRENT_VERSION:
-            break;
-        default:
-            NRF_LOG_ERROR("Unsupported slotConfig migration attempted! (%d -> %d)", slotConfig.version, TAG_SLOT_CONFIG_CURRENT_VERSION);
-            break;
-    }
+bool tag_emulation_config_trusted(void) {
+    return config_trusted && !slot_clear_pending();
 }
 
-/**
- * Load the emulated card configuration data, note that loading is just a card slot configuration
- */
-static void tag_emulation_load_config(void) {
-    uint16_t length = sizeof(slotConfig);
-    // Read the card slot configuration data
-    bool ret = fds_read_sync(FDS_EMULATION_CONFIG_FILE_ID, FDS_EMULATION_CONFIG_RECORD_KEY, &length, (uint8_t *)&slotConfig);
-    if (ret) {
-        // After the reading is completed, we will save a BCC of the current configuration. When it is stored later, it can be used as a reference for the contrast between changes.
-        calc_14a_crc_lut((uint8_t *)&slotConfig, sizeof(slotConfig), (uint8_t *)&m_slot_config_crc);
-        NRF_LOG_INFO("Load tag slot config done.");
-        if (slotConfig.version < TAG_SLOT_CONFIG_CURRENT_VERSION) {  // old slotConfig, need to migrate
-            tag_emulation_migrate_slot_config();
+// The temporary baseline marks the entire initialization, including a cut
+// before the normal configuration exists. Never infer first boot from missing
+// dumps on a provisioned device, or import unclassified records as defaults.
+static bool tag_emulation_factory_init(bool resuming, bool configured) {
+    _Alignas(4) tag_slot_config_t baseline = factory_config;
+    bool gap = false;
+    for (unsigned i = 0; i < TAG_MAX_SLOT_NUM; i++) {
+        for (unsigned sense = TAG_SENSE_LF; sense <= TAG_SENSE_HF; sense++) {
+            tag_specific_type_t type = sense == TAG_SENSE_HF ?
+                baseline.slots[i].tag_hf : baseline.slots[i].tag_lf;
+            if (!configured || !type) {
+                if (!side_records_absent(i, sense)) return false;
+                continue;
+            }
+            // Only a prefix of the ordered default writes can already exist.
+            fds_slot_record_map_t map;
+            get_fds_map_by_slot_sense_type_for_nick(i, sense, &map);
+            if (fds_is_exists(map.id, map.key)) return false;
+            get_fds_map_by_slot_sense_type_for_dump(i, sense, &map);
+            if (!fds_is_exists(map.id, map.key)) gap = true;
+            else if (gap) return false;
         }
-    } else {
-        NRF_LOG_INFO("Tag slot config does not exist.");
     }
+    if (!resuming && !fds_create_sync(FDS_EMULATION_CONFIG_FILE_ID, FDS_EMULATION_INIT_RECORD_KEY,
+                                      sizeof(baseline), &baseline, NULL)) return false;
+    if (!configured && !fds_create_sync(FDS_EMULATION_CONFIG_FILE_ID, FDS_EMULATION_CONFIG_RECORD_KEY,
+                                        sizeof(baseline), &baseline, NULL)) return false;
+    // Both baseline records have been verified before the first factory call.
+    for (unsigned i = 0; i < TAG_MAX_SLOT_NUM; i++) {
+        for (unsigned sense = TAG_SENSE_LF; sense <= TAG_SENSE_HF; sense++) {
+            tag_specific_type_t type = sense == TAG_SENSE_HF ?
+                baseline.slots[i].tag_hf : baseline.slots[i].tag_lf;
+            if (!type) continue;
+            tag_datas_factory_t factory = get_data_factory_from_tag_type(type);
+            if (!factory) return false;
+            initializing_default = true;
+            bool verified = factory(i, type);
+            initializing_default = false;
+            if (!verified) return false;
+        }
+    }
+    if (!fds_delete_sync(FDS_EMULATION_CONFIG_FILE_ID, FDS_EMULATION_INIT_RECORD_KEY)) return false;
+    slotConfig = baseline;
+    return true;
 }
 
-/**
- * Save the emulated card configuration data
- */
-static void tag_emulation_save_config(void) {
-    // We are configured the card slot configuration, and we need to calculate the current card slot configuration CRC code to judge whether the data below is updated
-    uint16_t new_calc_crc;
-    calc_14a_crc_lut((uint8_t *)&slotConfig, sizeof(slotConfig), (uint8_t *)&new_calc_crc);
-    if (new_calc_crc != m_slot_config_crc) {  // Before saving, make sure that the card slot configuration has changed
-        NRF_LOG_INFO("Save tag slot config start.");
-        bool ret = fds_write_sync(FDS_EMULATION_CONFIG_FILE_ID, FDS_EMULATION_CONFIG_RECORD_KEY, sizeof(slotConfig), (uint8_t *)&slotConfig);
-        if (ret) {
-            NRF_LOG_INFO("Save tag slot config success.");
-            m_slot_config_crc = new_calc_crc;
-        } else {
-            NRF_LOG_ERROR("Save tag slot config error.");
-        }
-    } else {
-        NRF_LOG_INFO("Tag slot config no change.");
+// Read into a temporary object. In particular a failing close may already
+// have copied every byte, including an out-of-range active slot.
+static bool tag_emulation_load_config(void) {
+    tag_slot_config_t candidate = {0};
+    uint16_t length = sizeof(candidate);
+    config_trusted = false;
+    memset(&slotConfig, 0, sizeof(slotConfig));
+    memset(pending_type, 0, sizeof(pending_type));
+    if (!slot_factory_recover()) {
+        boot_recovery_pending = true;
+        return false;
     }
+    uint32_t status = fds_read_result(FDS_EMULATION_CONFIG_FILE_ID, FDS_EMULATION_CONFIG_RECORD_KEY,
+                                      &length, (uint8_t *)&candidate);
+    if (status != NRF_SUCCESS && status != FDS_ERR_NOT_FOUND) return false;
+    bool resuming = fds_is_exists(FDS_EMULATION_CONFIG_FILE_ID, FDS_EMULATION_INIT_RECORD_KEY);
+    if (resuming && !fds_record_matches(FDS_EMULATION_CONFIG_FILE_ID, FDS_EMULATION_INIT_RECORD_KEY,
+                                       sizeof(factory_config), (const uint8_t *)&factory_config)) return false;
+    if (status == FDS_ERR_NOT_FOUND || resuming) {
+        bool configured = status == NRF_SUCCESS;
+        if (configured && (length != sizeof(candidate) || memcmp(&candidate, &factory_config, length))) return false;
+        config_trusted = tag_emulation_factory_init(resuming, configured);
+        if (config_trusted) boot_recovery_pending = false;
+        return config_trusted;
+    }
+    bool legacy = candidate.version < TAG_SLOT_CONFIG_CURRENT_VERSION;
+    if (candidate.version > TAG_SLOT_CONFIG_CURRENT_VERSION ||
+            length != (legacy ? 4 + 4 * TAG_MAX_SLOT_NUM : sizeof(candidate))) return false;
+    if (legacy) {
+        slotConfig = candidate;
+        tag_emulation_migrate_slot_config_v0_to_v8();
+        candidate = slotConfig;
+        memset(&slotConfig, 0, sizeof(slotConfig));
+    }
+    if (candidate.active_slot >= TAG_MAX_SLOT_NUM) return false;
+    for (unsigned i = 0; i < TAG_MAX_SLOT_NUM; i++) {
+        tag_specific_type_t hf = candidate.slots[i].tag_hf, lf = candidate.slots[i].tag_lf;
+        if ((hf && get_sense_type_from_tag_type(hf) != TAG_SENSE_HF) ||
+            (lf && get_sense_type_from_tag_type(lf) != TAG_SENSE_LF)) return false;
+    }
+    slotConfig = candidate;
+    config_trusted = true;
+    if (legacy && !tag_emulation_save_config()) config_trusted = false;
+    if (config_trusted) boot_recovery_pending = false;
+    return config_trusted;
+}
+
+static bool tag_emulation_save_config(void) {
+    if (!config_trusted) return false;
+    tag_slot_config_t stored;
+    uint16_t length = sizeof(stored);
+    uint32_t status = fds_read_result(FDS_EMULATION_CONFIG_FILE_ID, FDS_EMULATION_CONFIG_RECORD_KEY,
+                                      &length, (uint8_t *)&stored);
+    if (status != NRF_SUCCESS && status != FDS_ERR_NOT_FOUND) return false;
+    return (status == NRF_SUCCESS && length == sizeof(stored) && !memcmp(&stored, &slotConfig, length)) ||
+           store_slot_config(&slotConfig);
 }
 
 /**
@@ -717,6 +970,8 @@ void tag_emulation_sense_end(void) {
  * SEOS needs crypto. Ultralight C still misses reads during fast cold startup.
  * Audit callbacks and RF behavior before extending this list. */
 bool tag_emulation_rf_only_safe(void) {
+    if (fds_is_exists(FDS_FACTORY_UNDO_FILE_ID, FDS_FACTORY_UNDO_RECORD_KEY) ||
+        fds_is_exists(FDS_EMULATION_CONFIG_FILE_ID, FDS_EMULATION_INIT_RECORD_KEY)) return false;
     tag_slot_config_t config;
     uint16_t length = sizeof(config);
     if (!fds_read_sync(FDS_EMULATION_CONFIG_FILE_ID, FDS_EMULATION_CONFIG_RECORD_KEY,
@@ -736,16 +991,24 @@ bool tag_emulation_rf_only_safe(void) {
 /** Initialize the selected tag configuration and data. */
 void tag_emulation_init(void) {
     APP_ERROR_CHECK(app_timer_create(&m_web_link_timer, APP_TIMER_MODE_SINGLE_SHOT, web_link_timeout));
-    tag_emulation_load_config();  // Configuration of loading the card slot of the emulation card
-    tag_emulation_load_data();    // Load the data of the emulated card
+    if (tag_emulation_load_config()) tag_emulation_load_data();
 }
 
 /**
  * Save the tag data (written from RAM to Flash)
  */
-void tag_emulation_save(void) {
-    tag_emulation_save_config();  // Save the card slot configuration
-    tag_emulation_save_data();    // Save card slot data
+bool tag_emulation_save(void) {
+    // Only boot recovery may reload both sides: no live images were exposed.
+    // Runtime rollback must instead keep the dirty peer and retry in place.
+    bool recovering = !config_trusted && boot_recovery_pending;
+    if (recovering && !tag_emulation_load_config()) return false;
+    bool ready = !recovering || tag_emulation_load_data();
+    bool saved = ready && tag_emulation_save_data() && tag_emulation_save_config();
+    if (recovering && get_device_mode() == DEVICE_MODE_TAG) {
+        for (unsigned side = TAG_SENSE_LF; side <= TAG_SENSE_HF; side++)
+            if (slot_sense_requested[side]) tag_emulation_sense_switch(side, true);
+    }
+    return saved;
 }
 
 /**
@@ -761,24 +1024,6 @@ uint8_t tag_emulation_get_slot(void) {
 void tag_emulation_set_slot(uint8_t index) {
     slotConfig.active_slot = index;  // Re -set to the new switched card slot
     rgb_marquee_reset();             // force animation color refresh according to new slot
-}
-
-/**
- * Switch to the card slot of the specified index, this function will automatically complete the data loading
- */
-void tag_emulation_change_slot(uint8_t index, bool sense_disable) {
-    if (sense_disable) {
-        // Turn off the analog card to avoid triggering the emulation when switching the card slot
-        tag_emulation_sense_end();
-    }
-    tag_emulation_save_data();      // Save the data of the current card, in case of there is a change
-    g_is_tag_emulating = false;     // Reset the emulating flag
-    tag_emulation_set_slot(index);  // Update the index of the activated card slot
-    tag_emulation_load_data();      // Then reload the data of the card slot
-    if (sense_disable) {
-        // According to the configuration of the new card slot, the monitoring status of our update
-        tag_emulation_sense_run();
-    }
 }
 
 /**
@@ -798,6 +1043,7 @@ bool is_slot_enabled(uint8_t slot, tag_sense_type_t sense_type) {
  * Set whether the specified card slot is enabled
  */
 void tag_emulation_slot_set_enable(uint8_t slot, tag_sense_type_t sense_type, bool enable) {
+    if (!tag_emulation_config_trusted()) return;
     // Set the capacity of the corresponding card slot directly
     if (sense_type == TAG_SENSE_LF) {
         slotConfig.slots[slot].enabled_lf = enable;
@@ -851,89 +1097,20 @@ uint8_t tag_emulation_slot_find_prev(uint8_t slot_now) {
 /**
  * Set the card specified by the specified card slot card slot card type card to the specified type
  */
-void tag_emulation_change_type(uint8_t slot, tag_specific_type_t tag_type) {
-    tag_sense_type_t sense_type = get_sense_type_from_tag_type(tag_type);
-#if defined(PROJECT_CHAMELEON_ULTRA)
-    bool switching_special = slot == tag_emulation_get_slot() && sense_type == TAG_SENSE_HF &&
-                             (tag_type == TAG_TYPE_ST25TB512_AT || tag_type == TAG_TYPE_SLIX_L ||
-                              tag_type == TAG_TYPE_SLIX || tag_type == TAG_TYPE_PICOPASS ||
-                              slotConfig.slots[slot].tag_hf == TAG_TYPE_ST25TB512_AT ||
-                              slotConfig.slots[slot].tag_hf == TAG_TYPE_SLIX_L ||
-                              slotConfig.slots[slot].tag_hf == TAG_TYPE_SLIX ||
-                              slotConfig.slots[slot].tag_hf == TAG_TYPE_PICOPASS);
-    if (switching_special)
-        tag_emulation_sense_switch(TAG_SENSE_HF, false);
-#endif
-    NRF_LOG_INFO("sense type = %d", sense_type);
-    switch (sense_type) {
-        case TAG_SENSE_LF: {
-            slotConfig.slots[slot].tag_lf = tag_type;
-            break;
-        }
-        case TAG_SENSE_HF: {
-            slotConfig.slots[slot].tag_hf = tag_type;
-            break;
-        }
-        default:
-            break;  // never happen
+bool tag_emulation_change_type(uint8_t slot, tag_specific_type_t tag_type) {
+    if (!tag_emulation_config_trusted() || slot >= TAG_MAX_SLOT_NUM) return false;
+    tag_sense_type_t sense = get_sense_type_from_tag_type(tag_type);
+    if (sense == TAG_SENSE_NO) return false;
+    tag_specific_type_t committed = sense == TAG_SENSE_HF ?
+        slotConfig.slots[slot].tag_hf : slotConfig.slots[slot].tag_lf;
+    if (!committed && !tag_emulation_side_empty(slot, sense)) return false;
+    if (slot == tag_emulation_get_slot()) {
+        if (committed == tag_type) return reload_active_side(slot, sense, tag_type, NULL);
+        if (!pause_slot_side(sense)) return false;
     }
-    NRF_LOG_INFO("tag type = %d", tag_type);
-    // After the update is completed, we need to notify the relevant data in the update of the memory
-    if (sense_type != TAG_SENSE_NO &&
-            (slot == tag_emulation_get_slot() ||
-             (tag_type != TAG_TYPE_ST25TB512_AT && tag_type != TAG_TYPE_SLIX_L &&
-              tag_type != TAG_TYPE_SLIX && tag_type != TAG_TYPE_PICOPASS &&
-              slotConfig.slots[tag_emulation_get_slot()].tag_hf != TAG_TYPE_SLIX_L &&
-              slotConfig.slots[tag_emulation_get_slot()].tag_hf != TAG_TYPE_SLIX &&
-              slotConfig.slots[tag_emulation_get_slot()].tag_hf != TAG_TYPE_PICOPASS))) {
-        load_data_by_tag_type(slot, tag_type);
-        NRF_LOG_INFO("reload data success.");
-    }
-#if defined(PROJECT_CHAMELEON_ULTRA)
-    if (switching_special && get_device_mode() == DEVICE_MODE_TAG)
-        tag_emulation_sense_switch(TAG_SENSE_HF, true);
-#endif
-}
-
-/**
- * The factory initialization function of the card emulation.
- * Defaults to a dual-frequency card in slot 1, a hf M1 card in slot 2, and a lf em410x card in slot 3.
- */
-void tag_emulation_factory_init(void) {
-    fds_slot_record_map_t map_info;
-
-    // Initialized a dual -frequency card in the card slot, if there is no historical record, it is a new state of factory.
-    if (slotConfig.slots[0].enabled_hf && slotConfig.slots[0].tag_hf == TAG_TYPE_MIFARE_1024) {
-        // Initialize a high -frequency M1 card in the card slot 1, if it does not exist.
-        get_fds_map_by_slot_sense_type_for_dump(0, TAG_SENSE_HF, &map_info);
-        if (!fds_is_exists(map_info.id, map_info.key)) {
-            tag_emulation_factory_data(0, slotConfig.slots[0].tag_hf);
-        }
-    }
-
-    if (slotConfig.slots[0].enabled_lf && slotConfig.slots[0].tag_lf == TAG_TYPE_EM410X) {
-        // Initialize a low -frequency EM410X card in slot 1, if it does not exist.
-        get_fds_map_by_slot_sense_type_for_dump(0, TAG_SENSE_LF, &map_info);
-        if (!fds_is_exists(map_info.id, map_info.key)) {
-            tag_emulation_factory_data(0, slotConfig.slots[0].tag_lf);
-        }
-    }
-
-    if (slotConfig.slots[1].enabled_hf && slotConfig.slots[1].tag_hf == TAG_TYPE_MF0ICU1) {
-        // Initialize a high -frequency M1 card in the card slot 2, if it does not exist.
-        get_fds_map_by_slot_sense_type_for_dump(1, TAG_SENSE_HF, &map_info);
-        if (!fds_is_exists(map_info.id, map_info.key)) {
-            tag_emulation_factory_data(1, slotConfig.slots[1].tag_hf);
-        }
-    }
-
-    if (slotConfig.slots[2].enabled_lf && slotConfig.slots[2].tag_lf == TAG_TYPE_EM410X) {
-        // Initialize a low -frequency EM410X card in slot 3, if it does not exist.
-        get_fds_map_by_slot_sense_type_for_dump(2, TAG_SENSE_LF, &map_info);
-        if (!fds_is_exists(map_info.id, map_info.key)) {
-            tag_emulation_factory_data(2, slotConfig.slots[2].tag_lf);
-        }
-    }
+    // Never infer a new protocol from the size or contents of an old record.
+    pending_type[slot][sense] = committed == tag_type ? TAG_TYPE_UNDEFINED : tag_type;
+    return true;
 }
 
 void tag_emulation_sense_hold(bool hold) {
@@ -951,17 +1128,22 @@ static bool sync_snapshot_buffer(tag_specific_type_t type, tag_data_buffer_t *bu
 }
 
 uint32_t tag_emulation_place_revision(uint8_t slot, tag_sense_type_t sense) {
+    if (!tag_emulation_config_trusted()) return 0;
     if (slot >= TAG_MAX_SLOT_NUM || (sense != TAG_SENSE_HF && sense != TAG_SENSE_LF)) return 0;
     tag_specific_type_t type = sense == TAG_SENSE_HF ? slotConfig.slots[slot].tag_hf : slotConfig.slots[slot].tag_lf;
-    uint8_t metadata[] = {type >> 8, type, is_slot_enabled(slot, sense)};
+    uint8_t metadata[] = {slot, sense, type >> 8, type, is_slot_enabled(slot, sense)};
     uint32_t hash = fds_hash_bytes(2166136261u, metadata, sizeof(metadata));
     fds_slot_record_map_t map;
     get_fds_map_by_slot_sense_type_for_dump(slot, sense, &map);
     hash = fds_hash_sync(map.id, map.key, hash);
+    if (!hash) return 0;
     get_fds_map_by_slot_sense_type_for_nick(slot, sense, &map);
     hash = fds_hash_sync(map.id, map.key, hash);
+    if (!hash) return 0;
     tag_data_buffer_t *buffer = get_buffer_by_tag_type(type);
     if (slot == tag_emulation_get_slot() && buffer) {
+        // A quarantined loader cannot safely synchronize the live buffer.
+        if (load_failed[sense]) return 0;
         bool resume = !web_link_active &&
             (type == TAG_TYPE_ST25TB512_AT || type == TAG_TYPE_SLIX_L || type == TAG_TYPE_SLIX || type == TAG_TYPE_PICOPASS) && get_device_mode() != DEVICE_MODE_READER &&
             !slot_sense_held && slot_sense_requested[sense];
@@ -974,24 +1156,33 @@ uint32_t tag_emulation_place_revision(uint8_t slot, tag_sense_type_t sense) {
     return hash;
 }
 
-static bool store_slot_config(const tag_slot_config_t *config) {
+static bool write_slot_config(const tag_slot_config_t *config) {
+    if (!config_trusted) return false;
     if (!fds_write_sync(FDS_EMULATION_CONFIG_FILE_ID, FDS_EMULATION_CONFIG_RECORD_KEY,
                         sizeof(*config), (void *)config)) return false;
+    if (!fds_record_matches(FDS_EMULATION_CONFIG_FILE_ID, FDS_EMULATION_CONFIG_RECORD_KEY,
+                            sizeof(*config), (const uint8_t *)config)) return false;
+    return true;
+}
+
+static bool store_slot_config(const tag_slot_config_t *config) {
+    if (!write_slot_config(config)) return false;
     slotConfig = *config;
-    calc_14a_crc_lut((uint8_t *)&slotConfig, sizeof(slotConfig), (uint8_t *)&m_slot_config_crc);
     return true;
 }
 
 bool tag_emulation_snapshot(uint8_t slot, tag_sense_type_t sense,
     uint8_t *bytes, uint16_t *length, tag_specific_type_t *type) {
+    if (!tag_emulation_config_trusted()) return false;
     if (slot >= TAG_MAX_SLOT_NUM || (sense != TAG_SENSE_HF && sense != TAG_SENSE_LF)) return false;
     *type = sense == TAG_SENSE_HF ? slotConfig.slots[slot].tag_hf : slotConfig.slots[slot].tag_lf;
     if (*type == TAG_TYPE_UNDEFINED) return false;
     if (slot != tag_emulation_get_slot()) {
         fds_slot_record_map_t map;
         get_fds_map_by_slot_sense_type_for_dump(slot, sense, &map);
-        return fds_read_sync(map.id, map.key, length, bytes);
+        return fds_read_sync(map.id, map.key, length, bytes) && slot_record_valid(*type, bytes, *length);
     }
+    if (load_failed[sense]) return false;
     tag_data_buffer_t *buffer = get_buffer_by_tag_type(*type);
     if (!buffer || *length < buffer->length) return false;
     bool resume = get_device_mode() != DEVICE_MODE_READER && !slot_sense_held && slot_sense_requested[sense];
@@ -1029,6 +1220,7 @@ static bool restore_slot_buffer(tag_specific_type_t type, const uint8_t *bytes, 
 
 bool tag_emulation_slot_configure(uint8_t slot, tag_sense_type_t sense,
     tag_specific_type_t type, bool enabled, uint8_t *scratch, size_t capacity) {
+    if (!tag_emulation_config_trusted()) return false;
     if (!scratch || capacity < sizeof(m_tag_data_buffer_hf)) return false;
     if (slot >= TAG_MAX_SLOT_NUM || (sense != TAG_SENSE_HF && sense != TAG_SENSE_LF) ||
         (type == TAG_TYPE_UNDEFINED ? enabled : get_sense_type_from_tag_type(type) != sense)) return false;
@@ -1044,44 +1236,60 @@ bool tag_emulation_slot_configure(uint8_t slot, tag_sense_type_t sense,
     if (active && emulating) tag_emulation_sense_switch(sense, false);
     tag_data_buffer_t *buffer = get_buffer_by_tag_type(previous);
     uint16_t crc = buffer ? *buffer->crc : 0;
-    if (active && previous != type && buffer) memcpy(scratch, buffer->buffer, buffer->length);
-    bool loaded = !active || previous == type || load_data_by_tag_type(slot, type);
+    // Clearing a side never loads replacement data. Keep the original live
+    // buffer and its dirty state intact if the configuration write fails.
+    bool reload = active && previous != type && type != TAG_TYPE_UNDEFINED;
+    if (reload && buffer) memcpy(scratch, buffer->buffer, buffer->length);
+    bool loaded = !reload || load_data_by_tag_type(slot, type);
     bool saved = loaded && store_slot_config(&config);
-    bool ready = saved || !active || previous == type || restore_slot_buffer(previous, scratch, crc);
+    bool ready = saved || !reload || restore_slot_buffer(previous, scratch, crc);
+    if (saved && (previous != type || !type)) pending_type[slot][sense] = TAG_TYPE_UNDEFINED;
+    if (active && previous != type && (saved || !ready)) load_failed[sense] = !ready;
     if (active && emulating && ready) tag_emulation_sense_switch(sense, true);
     if (saved && active) light_up_by_slot();
     return saved;
 }
 
-bool tag_emulation_select_checked(uint8_t slot, uint8_t *scratch, size_t capacity) {
-    if (!scratch || capacity < sizeof(m_tag_data_buffer_hf)) return false;
-    if (slot >= TAG_MAX_SLOT_NUM) return false;
+static bool switch_slot(uint8_t slot, uint8_t *scratch, size_t capacity, bool emulating, bool persist) {
+    if (!scratch || capacity < sizeof(m_tag_data_buffer_hf) || slot >= TAG_MAX_SLOT_NUM) return false;
     uint8_t previous = tag_emulation_get_slot();
-    bool emulating = get_device_mode() != DEVICE_MODE_READER;
     if (emulating) tag_emulation_sense_end();
-    bool saved = save_data_by_tag_type(previous, slotConfig.slots[previous].tag_hf) &&
-                 save_data_by_tag_type(previous, slotConfig.slots[previous].tag_lf);
-    bool ready = true;
+    bool saved = tag_emulation_save_data();
     if (saved) {
         uint8_t lf_backup[sizeof(m_tag_data_buffer_lf)];
         uint16_t previous_hf_crc = m_tag_data_hf_crc, previous_lf_crc = m_tag_data_lf_crc;
         memcpy(scratch, m_tag_data_buffer_hf, sizeof(m_tag_data_buffer_hf));
         memcpy(lf_backup, m_tag_data_buffer_lf, sizeof(lf_backup));
         g_is_tag_emulating = false;
-        saved = load_data_by_tag_type(slot, slotConfig.slots[slot].tag_hf) &&
-                load_data_by_tag_type(slot, slotConfig.slots[slot].tag_lf);
-        if (saved) {
+        bool hf = load_data_by_tag_type(slot, slotConfig.slots[slot].tag_hf);
+        bool lf = load_data_by_tag_type(slot, slotConfig.slots[slot].tag_lf);
+        saved = hf && lf;
+        if (saved && persist) {
             tag_slot_config_t config = slotConfig;
             config.active_slot = slot;
             saved = store_slot_config(&config);
         }
         if (!saved) {
-            bool hf = restore_slot_buffer(slotConfig.slots[previous].tag_hf, scratch, previous_hf_crc);
-            bool lf = restore_slot_buffer(slotConfig.slots[previous].tag_lf, lf_backup, previous_lf_crc);
-            ready = hf && lf;
+            load_failed[TAG_SENSE_HF] = !restore_slot_buffer(slotConfig.slots[previous].tag_hf, scratch, previous_hf_crc);
+            load_failed[TAG_SENSE_LF] = !restore_slot_buffer(slotConfig.slots[previous].tag_lf, lf_backup, previous_lf_crc);
+        } else if (persist) {
+            apply_slot_change(previous, slot);
+        } else {
+            tag_emulation_set_slot(slot);
         }
     }
-    if (saved) apply_slot_change(previous, slot);
-    if (emulating && ready) tag_emulation_sense_run();
+    if (emulating) tag_emulation_sense_run();
     return saved;
+}
+
+bool tag_emulation_change_slot(uint8_t index, bool sense_disable) {
+    size_t capacity;
+    uint8_t *scratch = slot_switch_scratch(&capacity);
+    bool changed = switch_slot(index, scratch, capacity, sense_disable, false);
+    memset(scratch, 0, capacity);
+    return changed;
+}
+
+bool tag_emulation_select_checked(uint8_t slot, uint8_t *scratch, size_t capacity) {
+    return switch_slot(slot, scratch, capacity, get_device_mode() != DEVICE_MODE_READER, true);
 }

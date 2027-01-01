@@ -177,10 +177,8 @@ int nfc_desfire_save(tag_specific_type_t type, tag_data_buffer_t *buffer) {
 
 bool nfc_desfire_factory(uint8_t slot, tag_specific_type_t type) {
     /* Explicit identity-only defaults, not invented public files or keys. */
-    uint8_t bytes[24] = {7, 4, 1, 2, 3, 4, 5, 6, 0, 10, 0, 0, 'D', 'F', 'U', '1', 0x44, 3, 0x20, 2, 2, 0};
-    fds_slot_record_map_t map;
-    get_fds_map_by_slot_sense_type_for_dump(slot, TAG_SENSE_HF, &map);
-    return fds_write_sync(map.id, map.key, sizeof(bytes), bytes);
+    _Alignas(4) uint8_t bytes[24] = {7, 4, 1, 2, 3, 4, 5, 6, 0, 10, 0, 0, 'D', 'F', 'U', '1', 0x44, 3, 0x20, 2, 2, 0};
+    return tag_emulation_store_factory(slot, TAG_SENSE_HF, sizeof(bytes), bytes);
 }
 
 uint16_t nfc_desfire_image_command(bool write, uint16_t size, const uint8_t *data, uint8_t *output, uint16_t *length) {

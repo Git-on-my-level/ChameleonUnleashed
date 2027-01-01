@@ -112,6 +112,15 @@ int main(void) {
 #include <stdbool.h>
 #include <string.h>
 #include <assert.h>
+#define FDS_FACTORY_UNDO_FILE_ID 4098
+#define FDS_FACTORY_UNDO_RECORD_KEY 1
+#define FDS_EMULATION_INIT_RECORD_KEY 2
+static bool pending, initializing;
+static bool fds_is_exists(unsigned id, unsigned key) {
+ if (id == 4096 && key == 2) return initializing;
+ assert(id == 4098 && key == 1);
+ return pending;
+}
 #define FDS_EMULATION_CONFIG_FILE_ID 4096
 #define FDS_EMULATION_CONFIG_RECORD_KEY 1
 #define TAG_SLOT_CONFIG_CURRENT_VERSION 8
@@ -142,6 +151,13 @@ bool fds_read_sync(unsigned f,unsigned k,uint16_t *length,uint8_t *buffer) {
 int main(void) {
  saved.version = 8;
  saved.slots[0].enabled_hf = true;
+ saved.slots[0].tag_hf = TAG_TYPE_MIFARE_Mini;
+ pending = true;
+ assert(!tag_emulation_rf_only_safe());
+ pending = false;
+ initializing = true;
+ assert(!tag_emulation_rf_only_safe());
+ initializing = false;
  unsigned admitted[] = {TAG_TYPE_MIFARE_Mini, TAG_TYPE_MIFARE_4096,
      TAG_TYPE_NTAG_213, TAG_TYPE_NTAG_212, TAG_TYPE_DESFIRE,
      TAG_TYPE_SLIX_L, TAG_TYPE_SLIX, TAG_TYPE_PICOPASS, TAG_TYPE_ST25TB512_AT};

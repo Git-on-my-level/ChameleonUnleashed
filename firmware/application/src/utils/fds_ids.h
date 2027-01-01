@@ -11,12 +11,18 @@
  */
 #define FDS_EMULATION_CONFIG_FILE_ID        0x1000
 #define FDS_EMULATION_CONFIG_RECORD_KEY     0x1
+// Temporary copy of the first-boot baseline. Removed after the last default.
+#define FDS_EMULATION_INIT_RECORD_KEY       0x2
 
 /*
  * Slot for settings like LED animation mode and future options
  */
 #define FDS_SETTINGS_FILE_ID                0x1001
 #define FDS_SETTINGS_RECORD_KEY             0x1
+
+// Temporary undo record for a legacy factory write, removed after verification.
+#define FDS_FACTORY_UNDO_FILE_ID            0x1002
+#define FDS_FACTORY_UNDO_RECORD_KEY         0x1
 
 /*
  * Each card slot has two types of data, high and low frequency

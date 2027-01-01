@@ -1256,20 +1256,10 @@ static int get_information_size_by_tag_type(tag_specific_type_t type) {
  * @return The length of the data that needs to be saved is that it does not save when 0
  */
 int nfc_tag_mf1_data_savecb(tag_specific_type_t type, tag_data_buffer_t *buffer) {
-    if (m_tag_type != TAG_TYPE_UNDEFINED) {
-        if (m_tag_information->config.mode_block_write == NFC_TAG_MF1_WRITE_SHADOW) {
-            NRF_LOG_INFO("The mf1 is shadow write mode.");
-            return 0;
-        }
-        if (m_tag_information->config.mode_block_write == NFC_TAG_MF1_WRITE_SHADOW_REQ) {
-            NRF_LOG_INFO("The mf1 will be set to shadow write mode.");
-            m_tag_information->config.mode_block_write = NFC_TAG_MF1_WRITE_SHADOW;
-        }
-        // Save the corresponding size data according to the current label type
-        return get_information_size_by_tag_type(type);
-    } else {
-        return 0;
-    }
+    if (m_tag_type != type || !m_tag_information || buffer->buffer != (uint8_t *)m_tag_information) return -1;
+    // Only the verified flash save may consume a pending shadow request.
+    if (m_tag_information->config.mode_block_write == NFC_TAG_MF1_WRITE_SHADOW) return 0;
+    return get_information_size_by_tag_type(type);
 }
 
 /** @brief MF1 load data
@@ -1313,6 +1303,7 @@ bool nfc_tag_mf1_data_factory(uint8_t slot, tag_specific_type_t tag_type) {
 
     // default mf1 info
     nfc_tag_mf1_information_t mf1_tmp_information;
+    memset(&mf1_tmp_information, 0, sizeof(mf1_tmp_information));
     nfc_tag_mf1_information_t *p_mf1_information;
     p_mf1_information = &mf1_tmp_information;
     int block_max = get_block_max_by_tag_type(tag_type);
@@ -1353,11 +1344,9 @@ bool nfc_tag_mf1_data_factory(uint8_t slot, tag_specific_type_t tag_type) {
 
     // save data to flash
     tag_sense_type_t sense_type = get_sense_type_from_tag_type(tag_type);
-    fds_slot_record_map_t map_info;
-    get_fds_map_by_slot_sense_type_for_dump(slot, sense_type, &map_info);
     int info_size = get_information_size_by_tag_type(tag_type);
     NRF_LOG_INFO("MF1 info size: %d", info_size);
-    bool ret = fds_write_sync(map_info.id, map_info.key, info_size, p_mf1_information);
+    bool ret = tag_emulation_store_factory(slot, sense_type, info_size, p_mf1_information);
     if (ret) {
         NRF_LOG_INFO("Factory slot data success.");
     } else {

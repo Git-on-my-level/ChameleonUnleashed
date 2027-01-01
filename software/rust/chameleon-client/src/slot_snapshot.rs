@@ -1,10 +1,152 @@
 //! Frozen slot transfers use the same explicit image envelope as the web API.
-use crate::{Client, Result, Sense, SlotImage, command::SLOT_SNAPSHOT, slot_image::geometry};
+use crate::{
+    Client, Result, Sense, SlotImage,
+    command::{SLOT_NAME_CHECKED, SLOT_RESTORE, SLOT_SNAPSHOT},
+    slot_image::geometry,
+    slots::{SlotSide, slot_index, validate_name},
+};
 use std::sync::atomic::Ordering;
 
+/// An upload bound to one reviewed slot side and its firmware revision.
+pub struct SlotRestore<'a> {
+    index: u8,
+    sense: Sense,
+    revision: [u8; 4],
+    image: &'a SlotImage,
+    wire: Vec<u8>,
+    name: &'a str,
+    enabled: bool,
+}
+
+// Inverse of decode(). Keep the explicit snapshot envelope on the wire.
+fn encode(image: &SlotImage) -> Result<Vec<u8>> {
+    image.validate()?;
+    let id = image.tag_type;
+    let (unit, count, _) = geometry(id)?;
+    let [hi, lo] = id.to_be_bytes();
+    let [mh, ml] = (image.memory.len() as u16).to_be_bytes();
+    let mut bytes = if matches!(id, 1300 | 1500 | 1501 | 1510 | 2000) {
+        vec![2, hi, lo, mh, ml]
+    } else if id < 1000 {
+        vec![1, hi, lo, ml, mh, ml, 0, 0, 0]
+    } else {
+        let uid = image.identity[0] as usize;
+        let mut bytes = vec![
+            1,
+            hi,
+            lo,
+            unit as u8,
+            mh,
+            ml,
+            uid as u8,
+            image.identity[uid + 4],
+            if unit == 4 { 5 } else { 7 },
+        ];
+        bytes.extend(&image.identity[1..uid + 4]);
+        bytes.extend(&image.identity[uid + 5..]);
+        bytes.extend(&image.options);
+        if unit == 4 {
+            bytes.extend((count as u16).to_be_bytes());
+        }
+        bytes
+    };
+    bytes.extend(&image.memory);
+    if bytes.len() > 4500 {
+        return Err("Slot image exceeds transfer capacity".into());
+    }
+    Ok(bytes)
+}
+
 impl Client {
+    pub fn prepare_slot_restore<'a>(
+        &mut self,
+        number: u8,
+        image: &'a SlotImage,
+        name: &'a str,
+        enabled: bool,
+        expected: &SlotSide,
+    ) -> Result<SlotRestore<'a>> {
+        self.require_slot_commands(&[SLOT_RESTORE, SLOT_SNAPSHOT, SLOT_NAME_CHECKED])?;
+        if !name.is_empty() {
+            validate_name(name)?;
+        }
+        let index = slot_index(number)?;
+        let sense = image.sense()?;
+        let wire = encode(image)?;
+        let mut plan = vec![0, index, sense.code()];
+        plan.extend(expected.tag_type.to_be_bytes());
+        plan.extend(image.tag_type.to_be_bytes());
+        let revision = self
+            .slot_command(SLOT_RESTORE, &plan)?
+            .try_into()
+            .map_err(|_| "Invalid slot revision")?;
+        if revision == [0; 4] {
+            return Err("Unavailable slot revision".into());
+        }
+        Ok(SlotRestore {
+            index,
+            sense,
+            revision,
+            image,
+            wire,
+            name,
+            enabled,
+        })
+    }
+
+    pub fn restore_slot_side(&mut self, item: &SlotRestore<'_>) -> Result<()> {
+        let mut begin = vec![1, item.index, item.sense.code()];
+        begin.extend((item.wire.len() as u16).to_be_bytes());
+        begin.extend(item.revision);
+        let token = self.slot_command(SLOT_RESTORE, &begin)?;
+        if token.len() != 4 || token == [0; 4] {
+            return Err("Invalid slot upload token".into());
+        }
+        for (i, chunk) in item.wire.chunks(500).enumerate() {
+            let mut frame = vec![2];
+            frame.extend(&token);
+            frame.extend(((i * 500) as u16).to_be_bytes());
+            frame.extend(chunk);
+            self.mutate(SLOT_RESTORE, &frame)?;
+        }
+        let mut commit = vec![3];
+        commit.extend(&token);
+        commit.extend([u8::from(item.enabled), item.name.len() as u8]);
+        commit.extend(item.name.as_bytes());
+        // Success requires firmware readback of the native image, name and
+        // configuration from flash. Also compare the resulting serial view.
+        self.mutate(SLOT_RESTORE, &commit)?;
+        if self.snapshot_slot(item.index, item.sense)? != *item.image {
+            return Err("Restored slot image differs".into());
+        }
+        let slots = self.slots()?;
+        let actual = slots[item.index as usize].side(item.sense);
+        if actual.tag_type != item.image.tag_type
+            || actual.name != item.name
+            || actual.enabled != item.enabled
+        {
+            return Err("Restored slot metadata differs".into());
+        }
+        Ok(())
+    }
+
     pub fn supports_slot_snapshot(&self) -> bool {
         self.capabilities.contains(&SLOT_SNAPSHOT)
+    }
+
+    /// Full backups must never fall back to reading shared active-slot buffers.
+    pub fn require_slot_snapshot(&self) -> Result<()> {
+        if !self.supports_slot_snapshot() {
+            return Err(
+                "Full backup requires firmware with frozen slot snapshots (command 1043)".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn read_frozen_slot_image(&mut self, number: u8, sense: Sense) -> Result<SlotImage> {
+        self.require_slot_snapshot()?;
+        self.snapshot_slot(slot_index(number)?, sense)
     }
 
     pub(crate) fn snapshot_slot(&mut self, index: u8, sense: Sense) -> Result<SlotImage> {
@@ -63,7 +205,7 @@ fn decode(bytes: &[u8]) -> Result<SlotImage> {
         options: vec![],
         memory: vec![],
     };
-    if bytes[0] == 2 && matches!(id, 1300 | 1500 | 1501 | 2000) {
+    if bytes[0] == 2 && matches!(id, 1300 | 1500 | 1501 | 1510 | 2000) {
         let length = u16::from_be_bytes([bytes[3], bytes[4]]) as usize;
         if bytes.len() != length + 5 {
             return Err("Truncated slot image payload".into());
@@ -146,6 +288,7 @@ mod tests {
     fn image_envelopes_preserve_activation_options_and_extra_type2_pages() {
         let bytes = classic();
         let image = decode(&bytes).unwrap();
+        assert_eq!(decode(&encode(&image).unwrap()).unwrap(), image);
         assert_eq!(image.tag_type, 1003);
         assert_eq!(
             image.identity,
@@ -159,6 +302,11 @@ mod tests {
         bytes.extend([1, 4, 1, 0, 20]);
         bytes.extend(0..132);
         let image = decode(&bytes).unwrap();
+        let mut loadable = image.clone();
+        for i in [83, 87, 91] {
+            loadable.memory[i] = 0;
+        }
+        assert_eq!(decode(&encode(&loadable).unwrap()).unwrap(), loadable);
         assert_eq!(image.tag_type, 1105);
         assert_eq!(image.options, [1, 3, 1]);
         assert_eq!(image.memory, (0..132).collect::<Vec<_>>());
@@ -173,8 +321,20 @@ mod tests {
     }
 
     #[test]
+    fn lf_backup_envelopes_keep_the_full_stored_id() {
+        for (id, length) in [(202u16, 16), (203, 6), (300, 8)] {
+            let [hi, lo] = id.to_be_bytes();
+            let mut bytes = vec![1, hi, lo, length, 0, length, 0, 0, 0];
+            bytes.extend(0..length);
+            let image = decode(&bytes).unwrap();
+            assert_eq!(image.tag_type, id);
+            assert_eq!(image.memory, bytes[9..]);
+        }
+    }
+
+    #[test]
     fn v2_envelopes_keep_legacy_payloads_and_reject_truncated_or_unknown_images() {
-        for id in [1300u16, 1500, 1501, 2000] {
+        for id in [1300u16, 1500, 1501, 1510, 2000] {
             let mut payload = match id {
                 1300 => vec![
                     7, 4, 1, 2, 3, 4, 5, 6, 0, 10, 0, 0, b'D', b'F', b'U', b'1', 0x44, 3, 0x20, 2,
@@ -182,6 +342,7 @@ mod tests {
                 ],
                 1500 => vec![0; 112],
                 1501 => vec![0; 192],
+                1510 => (0..=255).collect(),
                 _ => vec![0; 77],
             };
             if id == 2000 {
@@ -193,6 +354,7 @@ mod tests {
             bytes.extend(id.to_be_bytes());
             bytes.extend((payload.len() as u16).to_be_bytes());
             bytes.extend(&payload);
+            assert_eq!(encode(&decode(&bytes).unwrap()).unwrap(), bytes);
             assert_eq!(decode(&bytes).unwrap().memory, payload);
             for end in 0..bytes.len() {
                 assert!(decode(&bytes[..end]).is_err());
@@ -223,6 +385,24 @@ mod tests {
             client.read_slot_image(3, Sense::Hf).unwrap(),
             decode(&bytes).unwrap()
         );
+        drop(client);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn full_backup_refuses_legacy_firmware_without_any_image_or_selection_commands() {
+        let (mut client, worker) = test_support::device(vec![]);
+        assert!(
+            client
+                .require_slot_snapshot()
+                .unwrap_err()
+                .to_string()
+                .contains("1043")
+        );
+        for sense in [Sense::Hf, Sense::Lf] {
+            let error = client.read_frozen_slot_image(1, sense).unwrap_err();
+            assert!(error.to_string().contains("1043"));
+        }
         drop(client);
         worker.join().unwrap();
     }

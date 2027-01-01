@@ -122,8 +122,12 @@ HF/LF images run. Stop before editing stored data:
 slot stop
 ```
 
-To back up a stored HF image, choose **Export image…** in the menu and save as
-JSON to preserve its exact activation data and emulator settings.
+With firmware supporting commands 1043 and 1045, use `slot backup -o set-a.json` to save all
+occupied HF and LF sides, including their names and enabled states. Use a new
+file for each set and keep it private.
+With checked-upload firmware, rotate one image into an empty HF side using
+`slot restore set-a.json --map 1hf:5`.
+For a single image, choose **Export image…** and save as JSON.
 [Slot formats and settings →](REFERENCE.md#slots-and-emulation)
 
 ## Sniff an exchange

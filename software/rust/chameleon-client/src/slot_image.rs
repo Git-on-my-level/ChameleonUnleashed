@@ -20,13 +20,15 @@ pub(crate) fn geometry(id: u16) -> Result<(usize, usize, usize)> {
         1108 => (4, 41, 11),
         1500 => (1, 112, 0),
         1501 => (1, 192, 0),
+        1510 => (1, 256, 0),
         2000 => (1, 77, 0),
         100 => (1, 5, 0),
         104 | 200 => (1, 13, 0),
-        150 | 310 => (1, 8, 0),
+        150 | 300 | 310 => (1, 8, 0),
         170 => (1, 4, 0),
         180 => (1, 5, 0),
-        201 => (1, 16, 0),
+        201 | 202 => (1, 16, 0),
+        203 => (1, 6, 0),
         _ => return Err("Unsupported slot image type".into()),
     })
 }
@@ -38,9 +40,20 @@ fn lf_command(id: u16) -> Result<u16> {
         150 => SET_PAC_IMAGE,
         201 => SET_IOPROX_IMAGE,
         180 => SET_JABLOTRON_IMAGE,
+        202 => SET_PYRAMID_IMAGE,
+        203 => SET_PARADOX_IMAGE,
+        300 => SET_INDALA_IMAGE,
         310 => SET_IDTECK_IMAGE,
         _ => return Err("Unsupported LF type".into()),
     })
+}
+fn raw_hf_commands(id: u16) -> Option<(u16, u16)> {
+    match id {
+        1500 | 1501 => Some((GET_NFCV_IMAGE, SET_NFCV_IMAGE)),
+        1510 => Some((GET_PICOPASS_IMAGE, SET_PICOPASS_IMAGE)),
+        2000 => Some((GET_ST25TB_IMAGE, SET_ST25TB_IMAGE)),
+        _ => None,
+    }
 }
 impl SlotImage {
     pub fn sense(&self) -> Result<Sense> {
@@ -69,6 +82,7 @@ impl SlotImage {
             let uid = *self.identity.first().ok_or("Missing slot identity")? as usize;
             if ![4, 7, 10].contains(&uid)
                 || self.identity.len() < uid + 5
+                || self.identity[uid + 4] > 254
                 || self.identity.len() != uid + 5 + self.identity[uid + 4] as usize
             {
                 return Err("Invalid slot activation data".into());
@@ -116,7 +130,7 @@ impl SlotImage {
             let counters = extra - 10;
             for i in 0..counters {
                 if self.memory[unit * count + i * 4 + 3] != 0 {
-                    return Err("Serial firmware cannot restore Type 2 authentication/tearing flags; retain the backup and reset those flags explicitly before loading".into());
+                    return Err("Legacy slot load cannot restore Type 2 authentication/tearing flags. Use slot backup and slot restore with checked-upload firmware".into());
                 }
             }
         }
@@ -156,18 +170,10 @@ impl Client {
             if write {
                 commands.push(lf_command(id)?);
             }
-        } else if matches!(id, 1500 | 1501 | 2000) {
-            commands.push(if id == 2000 {
-                GET_ST25TB_IMAGE
-            } else {
-                GET_NFCV_IMAGE
-            });
+        } else if let Some((get, set)) = raw_hf_commands(id) {
+            commands.push(get);
             if write {
-                commands.push(if id == 2000 {
-                    SET_ST25TB_IMAGE
-                } else {
-                    SET_NFCV_IMAGE
-                });
+                commands.push(set);
             }
         } else {
             commands.push(GET_ACTIVATION);
@@ -301,15 +307,8 @@ impl Client {
                 }
                 image.memory.drain(..2);
             }
-        } else if matches!(id, 1500 | 1501 | 2000) {
-            image.memory = self.slot_command(
-                if id == 2000 {
-                    GET_ST25TB_IMAGE
-                } else {
-                    GET_NFCV_IMAGE
-                },
-                &[],
-            )?;
+        } else if let Some((get, _)) = raw_hf_commands(id) {
+            image.memory = self.slot_command(get, &[])?;
         } else {
             image.identity = self.slot_command(GET_ACTIVATION, &[])?;
             if unit == 16 {
@@ -363,7 +362,7 @@ impl Client {
         image.validate()?;
         Ok(image)
     }
-    pub fn load_slot_image(&mut self, number: u8, image: &SlotImage) -> Result<()> {
+    pub(crate) fn check_slot_load(&self, image: &SlotImage) -> Result<()> {
         image.validate_load()?;
         self.require_image_commands(image.tag_type, true)?;
         self.require_slot_commands(&[
@@ -374,7 +373,13 @@ impl Client {
             GET_SLOT_INFO,
             GET_SLOT_ENABLED,
             GET_SLOT_NAME,
-        ])?;
+            GET_MODE,
+            GET_ACTIVE_SLOT,
+            SET_ACTIVE_SLOT,
+        ])
+    }
+    pub fn load_slot_image(&mut self, number: u8, image: &SlotImage) -> Result<()> {
+        self.check_slot_load(image)?;
         self.with_slot(number, true, |client| {
             client.initialize_slot(number,image.tag_type)?;
             let id=image.tag_type;
@@ -387,7 +392,7 @@ impl Client {
                 }
             }
             else if id<1000 { client.mutate(lf_command(id)?,&image.memory)?; }
-            else if matches!(id,1500|1501|2000) { client.mutate(if id==2000 {SET_ST25TB_IMAGE} else {SET_NFCV_IMAGE},&image.memory)?; }
+            else if let Some((_,set))=raw_hf_commands(id) { client.mutate(set,&image.memory)?; }
             else {
                 client.mutate(SET_ACTIVATION,&image.identity)?;
                 for (chunk,bytes) in image.memory[..count*unit].chunks(32*unit).enumerate() {

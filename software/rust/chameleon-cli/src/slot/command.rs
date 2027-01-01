@@ -40,6 +40,27 @@ pub(super) enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Save all occupied HF and LF sides, names and enabled flags to a new JSON file.
+    Backup {
+        /// New .json backup file. Existing files are never overwritten.
+        #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
+        output: PathBuf,
+    },
+    /// Restore a backup to the original slots or selected destinations.
+    Restore {
+        /// JSON file saved by slot backup.
+        #[arg(value_hint = clap::ValueHint::FilePath)]
+        file: PathBuf,
+        /// Map each side once, e.g. --map 1:5 --map 2hf:6 --map 3lf:6.
+        #[arg(long = "map", value_name = "SOURCE:DEST", value_parser = backup::mapping)]
+        mappings: Vec<backup::Mapping>,
+        /// Allow replacement of occupied sides after confirmation.
+        #[arg(long)]
+        replace: bool,
+        /// Confirm all planned replacements without prompting.
+        #[arg(long, requires = "replace")]
+        yes: bool,
+    },
     /// Start the selected slot's enabled HF/LF images; continues after exit.
     Start {
         /// Slot number (1–8); choose interactively when omitted.

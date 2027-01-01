@@ -14,6 +14,7 @@ typedef struct {
 } slot_image_shape_t;
 
 bool slot_image_shape(tag_specific_type_t type, slot_image_shape_t *shape);
+bool slot_record_valid(tag_specific_type_t type, const uint8_t *native, size_t length);
 bool slot_image_encode(tag_specific_type_t type, const uint8_t *native, size_t native_size,
     uint8_t *wire, size_t capacity, uint16_t *size);
 bool slot_image_decode(const uint8_t *wire, size_t size, uint8_t *native,

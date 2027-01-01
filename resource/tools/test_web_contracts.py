@@ -1,5 +1,6 @@
 """Host checks for USB identity, source routing and the embedded HTTP boundary."""
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -62,15 +63,59 @@ class WebContracts(unittest.TestCase):
         tags=ROOT/'firmware/application/src/rfid/nfctag'
         source=(tags/'tag_emulation.c').read_text()
         storage='\n'.join(function(source,name) for name in [
-            'tag_emulation_sense_switch','tag_emulation_sense_switch_all',
+            'tag_emulation_config_trusted','tag_emulation_sense_switch','tag_emulation_sense_switch_all',
             'tag_emulation_sense_end','tag_emulation_sense_run','tag_emulation_sense_hold',
             'tag_emulation_load_by_buffer','load_data_by_tag_type',
-            'save_data_by_tag_type','sync_snapshot_buffer','tag_emulation_place_revision','store_slot_config','tag_emulation_snapshot','restore_slot_buffer',
-            'tag_emulation_slot_configure','tag_emulation_select_checked'])
+            'transition_shadow_request','save_data_by_tag_type','sync_snapshot_buffer','tag_emulation_place_revision','write_slot_config','store_slot_config',
+            'tag_emulation_slot_set_enable','tag_emulation_load_clone','tag_emulation_verify_clone',
+            'tag_emulation_images_ready','save_active_side','tag_emulation_save_config','tag_emulation_save_data','tag_emulation_load_data',
+            'tag_emulation_migrate_slot_config_v0_to_v8', 'side_records_absent', 'tag_emulation_factory_init',
+            'tag_emulation_load_config', 'tag_emulation_save', 'pause_slot_side', 'tag_emulation_factory_matches',
+            'tag_emulation_side_empty', 'tag_emulation_first_empty_slot',
+            'tag_emulation_store_factory', 'tag_emulation_factory_blank', 'initialize_side', 'reload_active_side', 'tag_emulation_factory_data',
+            'tag_emulation_change_type',
+            'tag_emulation_snapshot','restore_slot_buffer',
+            'tag_emulation_delete_data','tag_emulation_slot_configure','switch_slot',
+            'tag_emulation_change_slot','tag_emulation_select_checked'])
+        app = ROOT/'firmware/application/src'
+        main = (app/'app_main.c').read_text()
+        commands = (app/'app_cmd.c').read_text()
+        control = (app/'services/control.c').read_text()
+        dispatch = '\n'.join(function(control, name) for name in (
+            'web_session_end', 'web_session_disconnect', 'web_session_poll', 'web_session_active'))
+        dispatch += '\n' + '\n'.join(function(commands, name) for name in (
+            'rf_only_command_allowed', 'image_family_matches', 'image_command_status', 'on_data_frame_received'))
+        reset = '\n'.join((
+            function(main, 'hold_for_shutdown'), function(main, 'arm_shutdown_wake'),
+            function(main, 'prepare_clone_side'), function(main, 'save_clone_name'),
+            '#define PROJECT_CHAMELEON_ULTRA',
+            function(commands, 'cmd_processor_change_device_mode'),
+            function(commands, 'cmd_processor_slot_clear_checked'),
+            '#undef PROJECT_CHAMELEON_ULTRA',
+            function(commands, 'cmd_processor_get_slot_tag_nick'),
+            function(commands, 'cmd_processor_delete_slot_tag_nick'),
+            function(commands, 'cmd_processor_hf14a_get_anti_coll_data'),
+            function(commands, 'cmd_processor_set_slot_data_default'),
+            function(commands, 'cmd_processor_hf14a_4_set_anti_coll'),
+            function(commands, 'cmd_processor_set_slot_tag_type'),
+            function(main, 'prepare_system_off'), function(main, 'restart_full_boot'),
+            function(commands, 'cmd_processor_enter_bootloader'),
+            function(commands, 'cmd_processor_delete_slot_sense_type'),
+            function((app/'net/update_api.c').read_text(), 'web_update_poll')))
         type2=(tags/'hf/nfc_mf0_ntag.c').read_text()
         geometry='\n'.join(function(type2,name) for name in [
             'nfc_tag_mf0_ntag_get_nr_pages_by_tag_type','get_total_pages_by_tag_type',
             'get_information_size_by_tag_type','nfc_tag_mf0_ntag_image_size'])
+        # Compile the actual Type 2 initializer with the slot transaction.
+        geometry += '\n' + type2[type2.index('#define VERSION_FIXED_HEADER'):type2.index('#define CMD_GET_VERSION')]
+        geometry += type2[type2.index('#define MF0ICU2_AUTH0_PAGE'):type2.index('#define CONF_PACK_PAGE_OFFSET')]
+        geometry += next(line for line in type2.splitlines() if line.startswith('#define PAGES_PER_VERSION')) + '\n'
+        geometry += '\n'.join(function(type2, name) for name in (
+            'get_nr_pages_by_tag_type', 'get_first_cfg_page_by_tag_type', 'is_ntag_type',
+            'get_version_page_by_tag_type', 'get_signature_page_by_tag_type'))
+        start = type2.rindex('typedef struct', 0, type2.index('nfc_tag_mf0_ntag_information_max_t;'))
+        geometry += '\n' + type2[start:type2.index('bool nfc_tag_mf0_ntag_data_factory(')]
+        geometry += function(type2, 'nfc_tag_mf0_ntag_data_factory')
         with tempfile.TemporaryDirectory() as tmp:
             directory=Path(tmp)
             (directory/'app_util.h').write_text('#define STATIC_ASSERT(c) _Static_assert(c,"layout")\n')
@@ -85,17 +130,69 @@ void light_up_by_slot(void);
 ''')
             (directory/'fds_util.h').write_text('''#include <stdint.h>
 #include <stdbool.h>
+uint32_t fds_read_result(uint16_t,uint16_t,uint16_t *,uint8_t *);
+#define NRF_SUCCESS 0
+#define FDS_ERR_NOT_FOUND 3
 bool fds_read_sync(uint16_t,uint16_t,uint16_t *,uint8_t *);
 bool fds_write_sync(uint16_t,uint16_t,uint16_t,void *);
-int fds_delete_sync(uint16_t,uint16_t);
+bool fds_create_tracked(uint16_t,uint16_t,uint16_t,void *,uint32_t *);
+bool fds_check_creation(uint16_t,uint16_t,uint32_t,bool);
+bool fds_create_sync(uint16_t,uint16_t,uint16_t,void *,bool *);
+uint32_t fds_read_journal_candidate(uint16_t,uint16_t,uint16_t *,uint8_t *);
+bool fds_ensure_journal(uint16_t,uint16_t,uint16_t,uint8_t *);
+bool fds_delete_sync(uint16_t,uint16_t);
+bool fds_delete_existing(uint16_t,uint16_t);
+bool fds_restore_journaled(uint16_t,uint16_t,uint16_t,uint8_t *);
 bool fds_is_exists(uint16_t,uint16_t);
+bool fds_record_matches(uint16_t,uint16_t,uint16_t,const uint8_t *);
 uint32_t fds_hash_sync(uint16_t,uint16_t,uint32_t);
 uint32_t fds_hash_bytes(uint32_t,const uint8_t *,size_t);
 ''')
             fixture=(ROOT/'resource/tools/tests/web_slots.c').read_text()
+            defaults = source[source.index('static const tag_slot_config_t factory_config'):source.index('// ********************** Specific parameter ends')]
+            fixture = fixture.replace('/* DEFAULTS */', defaults)
+            fixture = fixture.replace('/* LOAD_STATE */', source[
+                source.index('static enum { LOAD_OK'):source.index('APP_TIMER_DEF(m_web_link_timer)')])
+            fixture = fixture.replace('/* BOOT_STATE */', source[
+                source.index('static bool boot_recovery_pending'):source.index('static tag_slot_config_t slotConfig')])
+            fixture = fixture.replace('/* RESET_AND_DELETE */', reset)
+            fixture = fixture.replace('/* SERIAL_DISPATCH */', dispatch)
             fixture=fixture.replace('/* PRODUCTION_HASH */',function((ROOT/'firmware/application/src/utils/fds_util.c').read_text(),'fds_hash_bytes'))
+            classic = (tags/'hf/nfc_mf1.c').read_text()
+            callbacks = '\n'.join(function(classic, name) for name in (
+                'get_block_max_by_tag_type', 'get_information_size_by_tag_type', 'nfc_tag_mf1_data_savecb', 'nfc_tag_mf1_data_factory'))
+            callbacks = callbacks.replace('get_information_size_by_tag_type', 'mf1_information_size')
+            callbacks = callbacks.replace('m_tag_information', 'classic_image')
+            callbacks += '\n' + function(type2, 'nfc_tag_mf0_ntag_data_savecb')
+            lf = (tags/'lf/lf_tag_em.c').read_text()
+            callbacks += '\n' + '\n'.join(function(lf, name) for name in re.findall(
+                r'^bool (lf_tag_\w*data_factory)\(', lf, re.MULTILINE))
+            # Exercise each registered protocol with its actual factory callback.
+            factories = re.findall(r'\{TAG_SENSE_[HL]F,\s*(TAG_TYPE_\w+),[^\n]+?\b(\w+factory),', source)
+            self.assertGreaterEqual(len(factories), 31)
+            fixture = fixture.replace('/* FACTORY_MAP */', '\n'.join(
+                f'case {kind}: return {callback}(slot,type);' for kind, callback in factories))
+            fixture = fixture.replace('/* FACTORY_TYPES */', ', '.join(kind for kind, _ in factories))
+            nfc15 = (tags/'hf/nfc_15.c').read_text()
+            callbacks += '\n' + function(nfc15, 'image_blocks') + '\n' + function(nfc15, 'nfc_tag_15_factory')
+            callbacks += '\n' + function((tags/'hf/nfc_st25tb.c').read_text(), 'nfc_st25tb_data_factory')
+            callbacks += '\n' + function((tags/'hf/nfc_desfire.c').read_text(), 'nfc_desfire_factory')
+            callbacks += '\n' + function((tags/'hf/nfc_14a_4.c').read_text(), 'nfc_tag_14a_4_data_factory')
+            seos = (tags/'hf/nfc_seos.c').read_text()
+            callbacks += '\n' + '\n'.join(line for line in seos.splitlines() if line.startswith(
+                ('#define SEOS_ENCRYPTION_AES ', '#define SEOS_HASHING_SHA256 ')))
+            callbacks += '\n' + function(seos, 'nfc_tag_seos_data_factory')
+            fixture = fixture.replace('/* SHADOW_CALLBACKS */', callbacks)
             fixture=fixture.replace('/* PRODUCTION_ST25_SAVE */',function((tags/'hf/nfc_st25tb.c').read_text(),'nfc_st25tb_data_savecb'))
             fixture=fixture.replace('/* PRODUCTION_GEOMETRY */',geometry).replace('/* PRODUCTION_STORAGE */',storage)
+            fds = (app/'utils/fds_util.c').read_text()
+            fixture = fixture.replace('/* RECORD_IO */', '\n'.join(function(fds, name) for name in (
+                'fds_lookup', 'fds_is_exists', 'read_descriptor', 'fds_read_result', 'fds_read_journal_candidate',
+                'fds_read_sync', 'descriptor_matches', 'fds_record_matches', 'fds_create_sync', 'fds_ensure_journal',
+                'fds_write_sync', 'fds_create_tracked', 'fds_check_creation', 'delete_unique', 'fds_delete_sync', 'fds_delete_existing', 'fds_restore_journaled')))
+            (directory/'nrf_log.h').write_text('#define NRF_LOG_MODULE_REGISTER()\n#define NRF_LOG_ERROR(...) ((void)0)\n#define NRF_LOG_INFO(...) ((void)0)\n')
+            for name in ['nrf_log_ctrl.h', 'nrf_log_default_backends.h']:
+                (directory / name).write_text('')
             path = directory / 'slots.c'
             path.write_text(fixture)
             binary = directory / 'slots'
@@ -103,7 +200,7 @@ uint32_t fds_hash_bytes(uint32_t,const uint8_t *,size_t);
                 '-fshort-enums','-fsanitize=address,undefined',
                 '-I',str(directory),'-I',str(NET),'-I',str(SERVICES),'-I',str(tags),'-I',str(tags/'hf'),'-I',str(tags/'lf'),
                 '-I',str(ROOT/'firmware/common'),'-I',str(ROOT/'firmware/application/src'),
-                '-I',str(ROOT/'firmware/application/src/utils'),str(path),str(SERVICES/'slot_api.c'),
+                '-I',str(ROOT/'firmware/application/src/utils'),str(path),str(SERVICES/'slot_api.c'),str(app/'utils/dataframe.c'),
                 str(SERVICES/'slot_image.c'),str(ROOT/'firmware/application/src/rfid/nfctag/hf/desfire_model.c'),str(ROOT/'firmware/application/src/rfid/st25tb/model.c'),
                 *(str(ROOT/'firmware/application/src/rfid/iso15693'/f'{name}.c') for name in ('frame','memory','standard','slix','session')),
                 '-I',str(ROOT/'firmware/application/src/rfid'),'-o',str(binary)],check=True)
@@ -115,10 +212,23 @@ uint32_t fds_hash_bytes(uint32_t,const uint8_t *,size_t);
             path = Path(tmp) / 'fds.c'
             binary = Path(tmp) / 'fds'
             fixture=(ROOT/'resource/tools/tests/fds_read.c').read_text()
-            path.write_text(fixture.replace('/* PRODUCTION_READ */','\n'.join(function(source,name) for name in ['fds_read_sync','fds_hash_bytes','fds_hash_sync'])))
+            path.write_text(fixture.replace('/* PRODUCTION_READ */','\n'.join(function(source,name) for name in ['fds_lookup','fds_is_exists','read_descriptor','fds_read_result','fds_read_sync','descriptor_matches','fds_record_matches','fds_hash_bytes','fds_hash_sync'])))
             subprocess.run(['cc','-std=c11','-Wall','-Werror','-Wno-unused-parameter',
                 '-fsanitize=address,undefined',str(path),'-o',str(binary)],check=True)
             subprocess.run([str(binary)],check=True)
+
+    def test_fds_write_errors_reach_caller(self):
+        from native_test import run_c
+        source = (ROOT / 'firmware/application/src/utils/fds_util.c').read_text()
+        fixture = (ROOT / 'resource/tools/tests/fds_write.c').read_text()
+        self.assertIn('-Wl,--wrap=fds_gc', (ROOT / 'firmware/application/Makefile').read_text())
+        end = '} fds_operation_info;'
+        state = source[source.index('static volatile enum { GC_IDLE'):source.index(end) + len(end)]
+        functions = '\n'.join(function(source, name) for name in (
+            'fds_lookup', 'fds_evt_handler', 'start_gc', '__wrap_fds_gc', 'fds_gc_sync', 'fds_write_record_nogc',
+            'begin_record_operation', 'finish_record_operation', 'fds_write_wait', 'fds_write_sync', 'fds_create_sync',
+            'delete_one_sync', 'fds_create_tracked', 'fds_check_creation', 'delete_unique', 'fds_delete_sync'))
+        run_c(fixture.replace('/* STATE */', state).replace('/* FUNCTIONS */', functions))
 
     def test_device_metadata_and_persistent_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -137,7 +247,7 @@ void tag_emulation_get_specific_types_by_slot(uint8_t,tag_slot_specific_type_t *
 bool is_slot_enabled(uint8_t,tag_sense_type_t);
 ''')
             (directory/'ble_main.h').write_text('#include <stdint.h>\nextern uint16_t batt_lvl_in_milli_volts;\nextern uint8_t percentage_batt_lvl;\n')
-            (directory/'fds_util.h').write_text('#include <stdbool.h>\n#include <stdint.h>\nbool fds_read_sync(uint16_t,uint16_t,uint16_t *,uint8_t *);\n')
+            (directory/'fds_util.h').write_text('#include <stdbool.h>\n#include <stdint.h>\nuint32_t fds_read_result(uint16_t,uint16_t,uint16_t *,uint8_t *);\n#define NRF_SUCCESS 0\n#define FDS_ERR_NOT_FOUND 3\nbool fds_read_sync(uint16_t,uint16_t,uint16_t *,uint8_t *);\n')
             (directory/'tag_persistence.h').write_text('typedef struct {uint16_t key,id;} fds_slot_record_map_t;\nvoid get_fds_map_by_slot_sense_type_for_nick(uint8_t,tag_sense_type_t,void *);\n')
             settings=(ROOT/'firmware/application/src/settings.h').read_text()
             (directory/'settings.h').write_text(settings.replace('#include "utils.h"','#define ALIGN_U32 __attribute__((aligned(4)))'))
@@ -232,7 +342,7 @@ bool is_slot_enabled(uint8_t,tag_sense_type_t);
         with tempfile.TemporaryDirectory() as tmp:
             directory=Path(tmp)
             (directory/'app_timer.h').write_text('#include <stdint.h>\n#define APP_TIMER_TICKS(ms) ((ms)*16384u/1000u)\nuint32_t app_timer_cnt_get(void);\nuint32_t app_timer_cnt_diff_compute(uint32_t,uint32_t);\n')
-            (directory/'tag_emulation.h').write_text('#include <stdbool.h>\nbool tag_emulation_web_link_stop(void);\n')
+            (directory/'tag_emulation.h').write_text('#include <stdbool.h>\nbool tag_emulation_web_link_stop(void);\nbool tag_emulation_images_ready(void);\n')
             (directory/'rfid_main.h').write_text('extern bool g_is_tag_emulating;\ntypedef int device_mode_t;\n#define DEVICE_MODE_READER 1\nint get_device_mode(void);\nvoid reader_mode_enter(void);\nvoid tag_mode_enter(void);\n')
             (directory/'ble_main.h').write_text('#include <stdbool.h>\n#include <stdint.h>\nbool ble_slave_rf_only(void);\nuint16_t ble_nus_payload_limit(void);\nbool ble_stream_response(uint8_t *,uint16_t);\n#define BLE_LINK_INFO_BYTES 24u\nvoid ble_link_profile(uint8_t,uint8_t,uint8_t *);\n')
             origin = resource_origin('https://' + 'a' * (RESOURCE_ORIGIN_MAX_BYTES - 20) + '.cdn.example/')

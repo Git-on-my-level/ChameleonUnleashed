@@ -76,13 +76,11 @@ bool nfc_st25tb_data_factory(uint8_t slot, tag_specific_type_t type) {
     if (type != TAG_TYPE_ST25TB512_AT) {
         return false;
     }
-    uint8_t image[ST25TB_RECORD_SIZE] = {0};
+    _Alignas(4) uint8_t image[ST25TB_RECORD_SIZE] = {0};
     image[5] = 0x33;
     image[6] = 0x02;
     image[7] = 0xd0;
-    fds_slot_record_map_t map;
-    get_fds_map_by_slot_sense_type_for_dump(slot, TAG_SENSE_HF, &map);
-    return fds_write_sync(map.id, map.key, sizeof(image), image);
+    return tag_emulation_store_factory(slot, TAG_SENSE_HF, sizeof(image), image);
 }
 
 bool nfc_st25tb_set_image(const uint8_t data[ST25TB_IMAGE_SIZE]) {

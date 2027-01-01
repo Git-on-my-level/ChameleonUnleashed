@@ -517,6 +517,8 @@ LDFLAGS += -mcpu=cortex-m4
 LDFLAGS += -mfloat-abi=hard -mfpu=fpv4-sp-d16
 # let linker dump unused sections
 LDFLAGS += -Wl,--gc-sections
+# Serialize the SDK peer manager's anonymous GC events with synchronous GC.
+LDFLAGS += -Wl,--wrap=fds_gc
 # use newlib in nano version
 LDFLAGS += --specs=nano.specs
 

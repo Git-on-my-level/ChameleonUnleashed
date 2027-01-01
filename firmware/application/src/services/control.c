@@ -8,6 +8,7 @@
 #include "app_status.h"
 #include "data_cmd.h"
 #include "rfid_main.h"
+#include "tag_emulation.h"
 #include "nfca_commands.h"
 #include "hf_reader.h"
 #include "hf_radio.h"
@@ -77,6 +78,9 @@ api_response_t api_execute(api_source_t source, api_operation_t operation,
     if (source != API_SOURCE_HTTP && source != API_SOURCE_BLE) return result(400, 0);
     bool read_only = operation <= API_UNKNOWN_READ;
     web_session_poll();
+    if ((operation == API_READER_SESSION || operation == API_COMMAND ||
+         operation == API_TEAROFF_START || operation == API_CLASSIC_JOB_START) &&
+        !tag_emulation_images_ready()) return result(500, 0);
     if (session && session_source != source && !read_only) return result(409, 0);
     if ((web_update_entering() || ble_slave_rf_only()) && !read_only) return result(409, 0);
     if (!read_only && (usb_cdc_tearoff_running() || hf_sniff_active())) return result(409, 0);

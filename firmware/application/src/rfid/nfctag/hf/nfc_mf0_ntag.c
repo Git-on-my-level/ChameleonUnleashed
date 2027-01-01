@@ -293,8 +293,8 @@ static int get_block_max_by_tag_type(tag_specific_type_t tag_type, bool read) {
     else return max_pages;
 }
 
-static bool is_ntag() {
-    switch (m_tag_type) {
+static bool is_ntag_type(tag_specific_type_t tag_type) {
+    switch (tag_type) {
         case TAG_TYPE_NTAG_210:
         case TAG_TYPE_NTAG_212:
         case TAG_TYPE_NTAG_213:
@@ -304,6 +304,10 @@ static bool is_ntag() {
         default:
             return false;
     }
+}
+
+static bool is_ntag(void) {
+    return is_ntag_type(m_tag_type);
 }
 
 int get_version_page_by_tag_type(tag_specific_type_t tag_type) {
@@ -344,7 +348,7 @@ int get_version_page_by_tag_type(tag_specific_type_t tag_type) {
 int get_signature_page_by_tag_type(tag_specific_type_t tag_type) {
     int version_page_off;
 
-    switch (m_tag_type) {
+    switch (tag_type) {
         case TAG_TYPE_MF0UL11:
             version_page_off = MF0UL11_PAGES + MF0ULx1_NUM_CTRS + PAGES_PER_VERSION;
             break;
@@ -1268,22 +1272,10 @@ int nfc_tag_mf0_ntag_image_size(tag_specific_type_t type) {
  * @return to be saved, the length of the data that needs to be saved, it means not saved when 0
  */
 int nfc_tag_mf0_ntag_data_savecb(tag_specific_type_t type, tag_data_buffer_t *buffer) {
-    if (m_tag_type != TAG_TYPE_UNDEFINED && m_tag_information != NULL) {
-        // Add shadow mode handling
-        if (m_tag_information->config.mode_block_write == NFC_TAG_MF0_NTAG_WRITE_SHADOW) {
-            NRF_LOG_INFO("The mf0/ntag is in shadow write mode.");
-            return 0;
-        }
-        if (m_tag_information->config.mode_block_write == NFC_TAG_MF0_NTAG_WRITE_SHADOW_REQ) {
-            NRF_LOG_INFO("The mf0/ntag will be set to shadow write mode.");
-            m_tag_information->config.mode_block_write = NFC_TAG_MF0_NTAG_WRITE_SHADOW;
-        }
-        // Save the corresponding size data according to the current label type
-        return get_information_size_by_tag_type(type);
-    } else {
-        ASSERT(false);
-        return 0;
-    }
+    if (m_tag_type != type || !m_tag_information || buffer->buffer != (uint8_t *)m_tag_information) return -1;
+    // Only the verified flash save may consume a pending shadow request.
+    if (m_tag_information->config.mode_block_write == NFC_TAG_MF0_NTAG_WRITE_SHADOW) return 0;
+    return get_information_size_by_tag_type(type);
 }
 
 int nfc_tag_mf0_ntag_data_loadcb(tag_specific_type_t type, tag_data_buffer_t *buffer) {
@@ -1324,7 +1316,7 @@ bool nfc_tag_mf0_ntag_data_factory(uint8_t slot, tag_specific_type_t tag_type) {
     uint8_t default_p1[] = { 0xFA, 0x5C, 0x64, 0x80 };
     uint8_t default_p2[] = { 0x42, 0x48, 0x0F, 0xE0 };
 
-    if (!is_ntag()) {
+    if (!is_ntag_type(tag_type)) {
         default_p2[2] = 0;
         default_p2[3] = 0;
     }
@@ -1364,6 +1356,9 @@ bool nfc_tag_mf0_ntag_data_factory(uint8_t slot, tag_specific_type_t tag_type) {
             case TAG_TYPE_MF0UL21:
                 p_ntag_information->memory[first_cfg_page + 1][1] = 0x05; // set VCTID to 0x05
                 break;
+            case TAG_TYPE_NTAG_210:
+            case TAG_TYPE_NTAG_212:
+                break;
             case TAG_TYPE_NTAG_213:
             case TAG_TYPE_NTAG_215:
             case TAG_TYPE_NTAG_216:
@@ -1389,7 +1384,7 @@ bool nfc_tag_mf0_ntag_data_factory(uint8_t slot, tag_specific_type_t tag_type) {
     if (version_page > 0) {
         uint8_t *version_data = &p_ntag_information->memory[version_page][0];
 
-        switch (m_tag_type) {
+        switch (tag_type) {
             case TAG_TYPE_MF0UL11:
                 version_data[6] = MF0UL11_VERSION_STORAGE_SIZE;
                 version_data[2] = MF0ULx1_VERSION_PRODUCT_TYPE;
@@ -1459,11 +1454,9 @@ bool nfc_tag_mf0_ntag_data_factory(uint8_t slot, tag_specific_type_t tag_type) {
 
     // save data to flash
     tag_sense_type_t sense_type = get_sense_type_from_tag_type(tag_type);
-    fds_slot_record_map_t map_info;
-    get_fds_map_by_slot_sense_type_for_dump(slot, sense_type, &map_info);
     int info_size = get_information_size_by_tag_type(tag_type);
     NRF_LOG_INFO("MF0/NTAG info size: %d", info_size);
-    bool ret = fds_write_sync(map_info.id, map_info.key, info_size, p_ntag_information);
+    bool ret = tag_emulation_store_factory(slot, sense_type, info_size, p_ntag_information);
     if (ret) {
         NRF_LOG_INFO("Factory slot data success.");
     } else {

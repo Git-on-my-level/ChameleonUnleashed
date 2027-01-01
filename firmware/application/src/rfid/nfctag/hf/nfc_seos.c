@@ -795,26 +795,25 @@ int nfc_tag_seos_data_savecb(tag_specific_type_t type, tag_data_buffer_t *buffer
 bool nfc_tag_seos_data_factory(uint8_t slot, tag_specific_type_t tag_type) {
     if (tag_type != TAG_TYPE_SEOS) return false;
 
-    /* Build factory defaults on stack and write directly to FDS
-     * (same pattern as nfc_tag_mf1_data_factory). */
-    nfc_tag_seos_information_t info;
-    memset(&info, 0, sizeof(info));
+    // FDS reads complete words even for a packed image.
+    struct { _Alignas(4) nfc_tag_seos_information_t info; } image;
+    memset(&image, 0, sizeof(image));
 
     /* Placeholder 4-byte NXP-style UID */
-    info.res_coll.size    = NFC_TAG_14A_UID_SINGLE_SIZE;
-    info.res_coll.atqa[0] = 0x01;
-    info.res_coll.atqa[1] = 0x00;
-    info.res_coll.sak[0]  = 0x20;   /* ISO14443-4 */
-    info.res_coll.uid[0]  = 0x08;
-    info.res_coll.uid[1]  = 0x01;
-    info.res_coll.uid[2]  = 0x02;
-    info.res_coll.uid[3]  = 0x03;
+    image.info.res_coll.size    = NFC_TAG_14A_UID_SINGLE_SIZE;
+    image.info.res_coll.atqa[0] = 0x01;
+    image.info.res_coll.atqa[1] = 0x00;
+    image.info.res_coll.sak[0]  = 0x20;   /* ISO14443-4 */
+    image.info.res_coll.uid[0]  = 0x08;
+    image.info.res_coll.uid[1]  = 0x01;
+    image.info.res_coll.uid[2]  = 0x02;
+    image.info.res_coll.uid[3]  = 0x03;
 
     static const uint8_t default_ats[] = {
         0x05, 0x78, 0x77, 0x80, 0x02
     };
-    info.res_coll.ats.length = sizeof(default_ats);
-    memcpy(info.res_coll.ats.data, default_ats, sizeof(default_ats));
+    image.info.res_coll.ats.length = sizeof(default_ats);
+    memcpy(image.info.res_coll.ats.data, default_ats, sizeof(default_ats));
 
     // Load default values
     const uint8_t DEFAULT_DATA[] = {0x05, 0x00};
@@ -822,28 +821,26 @@ bool nfc_tag_seos_data_factory(uint8_t slot, tag_specific_type_t tag_type) {
     const uint8_t DEFAULT_TAG[] = {0xFF, 0x00};
     const uint8_t DEFAULT_DIVERSIFIER[] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
 
-    info.data_len = sizeof(DEFAULT_DATA);
-    memcpy(info.data, DEFAULT_DATA, info.data_len);
+    image.info.data_len = sizeof(DEFAULT_DATA);
+    memcpy(image.info.data, DEFAULT_DATA, image.info.data_len);
 
-    info.oid_len = sizeof(DEFAULT_OID);
-    memcpy(info.oid, DEFAULT_OID, info.oid_len);
+    image.info.oid_len = sizeof(DEFAULT_OID);
+    memcpy(image.info.oid, DEFAULT_OID, image.info.oid_len);
 
-    info.data_tag_len = sizeof(DEFAULT_TAG);
-    memcpy(info.data_tag, DEFAULT_TAG, info.data_tag_len);
+    image.info.data_tag_len = sizeof(DEFAULT_TAG);
+    memcpy(image.info.data_tag, DEFAULT_TAG, image.info.data_tag_len);
 
-    info.diversifier_len = sizeof(DEFAULT_DIVERSIFIER);
-    memcpy(info.diversifier, DEFAULT_DIVERSIFIER, info.diversifier_len);
+    image.info.diversifier_len = sizeof(DEFAULT_DIVERSIFIER);
+    memcpy(image.info.diversifier, DEFAULT_DIVERSIFIER, image.info.diversifier_len);
 
-    memset(info.authkey, 0, 16);
-    memset(info.privenc, 0, 16);
-    memset(info.privmac, 0, 16);
+    memset(image.info.authkey, 0, 16);
+    memset(image.info.privenc, 0, 16);
+    memset(image.info.privmac, 0, 16);
 
-    info.encr_alg = SEOS_ENCRYPTION_AES;
-    info.hash_alg = SEOS_HASHING_SHA256;
+    image.info.encr_alg = SEOS_ENCRYPTION_AES;
+    image.info.hash_alg = SEOS_HASHING_SHA256;
 
-    fds_slot_record_map_t map_info;
-    get_fds_map_by_slot_sense_type_for_dump(slot, TAG_SENSE_HF, &map_info);
-    bool ret = fds_write_sync(map_info.id, map_info.key, sizeof(info), &info);
+    bool ret = tag_emulation_store_factory(slot, TAG_SENSE_HF, sizeof(image), &image);
     NRF_LOG_INFO("SEOS factory slot %d: %s", slot, ret ? "OK" : "FAIL");
     return ret;
 }

@@ -426,36 +426,33 @@ int nfc_tag_14a_4_data_savecb(tag_specific_type_t type, tag_data_buffer_t *buffe
 bool nfc_tag_14a_4_data_factory(uint8_t slot, tag_specific_type_t tag_type) {
     if (tag_type != TAG_TYPE_HF14A_4) return false;
 
-    /* Build factory defaults on stack and write directly to FDS
-     * (same pattern as nfc_tag_mf1_data_factory). */
-    nfc_tag_14a_4_information_t info;
-    memset(&info, 0, sizeof(info));
+    // FDS reads complete words even for a packed image.
+    struct { _Alignas(4) nfc_tag_14a_4_information_t info; } image;
+    memset(&image, 0, sizeof(image));
 
     /* Placeholder 7-byte NXP-style UID */
-    info.res_coll.size    = NFC_TAG_14A_UID_DOUBLE_SIZE;
-    info.res_coll.atqa[0] = 0x04;
-    info.res_coll.atqa[1] = 0x00;
-    info.res_coll.sak[0]  = 0x20;   /* ISO14443-4 */
-    info.res_coll.uid[0]  = 0x04;
-    info.res_coll.uid[1]  = 0x01;
-    info.res_coll.uid[2]  = 0x02;
-    info.res_coll.uid[3]  = 0x03;
-    info.res_coll.uid[4]  = 0x04;
-    info.res_coll.uid[5]  = 0x05;
-    info.res_coll.uid[6]  = 0x06;
+    image.info.res_coll.size    = NFC_TAG_14A_UID_DOUBLE_SIZE;
+    image.info.res_coll.atqa[0] = 0x04;
+    image.info.res_coll.atqa[1] = 0x00;
+    image.info.res_coll.sak[0]  = 0x20;   /* ISO14443-4 */
+    image.info.res_coll.uid[0]  = 0x04;
+    image.info.res_coll.uid[1]  = 0x01;
+    image.info.res_coll.uid[2]  = 0x02;
+    image.info.res_coll.uid[3]  = 0x03;
+    image.info.res_coll.uid[4]  = 0x04;
+    image.info.res_coll.uid[5]  = 0x05;
+    image.info.res_coll.uid[6]  = 0x06;
 
     static const uint8_t default_ats[] = {
         0x10, 0x78, 0x80, 0x70, 0x02, 0x00,
         0x31, 0xC1, 0x64, 0x09, 0x97, 0x61,
         0x26, 0x00, 0x90, 0x00
     };
-    info.res_coll.ats.length = sizeof(default_ats);
-    memcpy(info.res_coll.ats.data, default_ats, sizeof(default_ats));
-    info.static_resp_count = 0;
+    image.info.res_coll.ats.length = sizeof(default_ats);
+    memcpy(image.info.res_coll.ats.data, default_ats, sizeof(default_ats));
+    image.info.static_resp_count = 0;
 
-    fds_slot_record_map_t map_info;
-    get_fds_map_by_slot_sense_type_for_dump(slot, TAG_SENSE_HF, &map_info);
-    bool ret = fds_write_sync(map_info.id, map_info.key, sizeof(info), &info);
+    bool ret = tag_emulation_store_factory(slot, TAG_SENSE_HF, sizeof(image), &image);
     NRF_LOG_INFO("14A-4 factory slot %d: %s", slot, ret ? "OK" : "FAIL");
     return ret;
 }

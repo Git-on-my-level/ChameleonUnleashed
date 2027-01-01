@@ -35,7 +35,7 @@ static unsigned sd_flash_write(uint32_t *dest, const uint32_t *src, unsigned wor
 }
 /* PRODUCTION_REPAIR */
 typedef unsigned ret_code_t;
-static struct { bool ignore_pm, waiting; } fds_operation_info;
+static struct { bool waiting; } fds_operation_info;
 static unsigned registrations, initializations;
 static void fds_evt_handler(void) {}
 static ret_code_t fds_register(void (*handler)(void)) {
@@ -106,6 +106,6 @@ int main(void) {
     reset();
     fds_util_init();
     assert(registrations == 1 && initializations == 1 && erases == 1 && writes == 1);
-    assert(fds_operation_info.ignore_pm && !fds_operation_info.waiting);
+    assert(!fds_operation_info.waiting);
     assert(!memcmp(flash, saved, sizeof(flash[0]) * 3));
 }

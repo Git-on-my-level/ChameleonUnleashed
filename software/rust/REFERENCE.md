@@ -142,9 +142,59 @@ chameleon slot clear 2 --hf --yes
   If busy, remove the reader and retry.
 
 Use JSON for backups: it retains activation data, settings and reserved bytes;
-LF requires it. ST25TB `.nfc` import needs `--chip-id N`. Nonzero Type 2
-authentication/tearing flags cannot be restored over serial; keep their JSON backup.
+LF requires it. ST25TB `.nfc` import needs `--chip-id N`. The single-image
+`slot load` command cannot set nonzero Type 2 authentication or tearing flags.
+Use `slot backup` and `slot restore` to preserve those bytes.
 Native persistence and RF still need qualification.
+
+### Offline slot library
+
+```sh
+chameleon slot backup -o set-a.json
+chameleon slot stop                       # Ultra only, before restore
+chameleon slot restore set-a.json          # original positions
+chameleon slot restore set-b.json --map 1:5 --map 2hf:6 --map 3lf:6
+chameleon slot restore set-a.json --map 8:5 --replace --yes
+```
+
+- Use a new file for each set. The version 1 JSON contains a `sides` array with
+  the source slot, sense, name, enabled flag and exact JSON slot image for
+  each occupied side. Keep these files private. They can contain sensitive data.
+- With `--map`, only listed sources are restored. `1:5` copies both saved sides
+  from slot 1 to slot 5. Add `hf` or `lf` to select one. Empty source sides
+  never clear a destination. Disabled images count as occupied. Each source
+  side and destination side can appear only once per restore. To copy the same
+  side to another slot, run a separate restore.
+- Occupied destinations require `--replace` and confirmation (`--yes` in scripts).
+  The CLI checks the whole file and planned writes first. Activation data can
+  contain at most 254 ATS bytes. Restore requires firmware with commands 1043
+  (snapshot), 1044 (checked upload) and 1045 (checked nickname reads). The upload targets a specific side
+  without selecting it. Firmware verifies the image, name and configuration
+  in flash, then the CLI checks a fresh snapshot and the resulting settings.
+  A failed restore stops and lists verified sides. Inspect the failed side
+  before retrying. Interrupted writes can leave it empty or partially changed.
+- Keep the device away from readers and avoid other slot changes throughout.
+  Full backup requires commands 1043 and 1045. It freezes one side at a time
+  and stops without creating a file if either metadata pass fails. Older
+  firmware cannot distinguish missing nicknames from flash errors.
+  Lite has no reader mode. This repository builds Ultra
+  firmware only. Lite restore requires compatible firmware with checked upload.
+  Generic Type 4 and SEOS images are unsupported. Any unsupported image
+  stops the backup before the CLI creates a file. Checked upload
+  preserves the full Type 2 counter pages, including authentication and tearing flags.
+- `slot clear` removes both the image and nickname, disables that side and
+  verifies physical vacancy. It requires commands 1045 and 1046. A leftover
+  record blocks initialization even if the slot list shows no type. Inspect
+  it before confirming a clear. If power fails during clear, run `slot stop`
+  on Ultra, inspect the slot, and retry the clear only for the intended side
+  with an explicit `--hf` or `--lf` flag. On older firmware, a readable nickname
+  record, even an empty one, blocks `slot init` and `slot load` on unconfigured
+  sides. When vacancy is unknown, confirmation permits a possible overwrite.
+- On Ultra, any button press assigned to clone uses the active slot's configured
+  types as templates. Successful reads go to the first slot with both sides
+  empty, using fresh defaults. Green confirms a saved clone. Red indicates
+  no space, a missed scan or a storage failure. Check the slot after an error.
+  Short and long presses follow the same rule.
 
 ## Classic recovery
 

@@ -11,6 +11,8 @@ typedef enum { DATA_SOURCE_USB, DATA_SOURCE_BLE, DATA_SOURCE_COUNT } data_source
 
 data_source_t data_frame_source(void);
 bool data_frame_reply_valid(void);
+uint32_t data_frame_request_generation(void);
+uint32_t data_frame_generation(data_source_t source);
 void data_frame_receive_from(data_source_t source, const uint8_t *data, uint16_t length);
 void data_frame_disconnect(data_source_t source);
 bool data_frame_usb_pending(uint16_t command);
