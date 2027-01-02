@@ -231,8 +231,9 @@ int lf_tag_data_loadcb(tag_specific_type_t type, tag_data_buffer_t *buffer) {
     // so that tag data (e.g., card numbers) can be converted to corresponding pwm sequence here.
     if ((type == TAG_TYPE_EM410X || type == TAG_TYPE_EM410X_ELECTRA) && buffer->length >= lf_em410x_id_size(type)) {
         const protocol *p = type == TAG_TYPE_EM410X_ELECTRA ? &em410x_electra : &em410x_64;
-        m_tag_type = type;
         void *codec = p->alloc();
+        if (!codec) return 0;
+        m_tag_type = type;
         m_pwm_seq = p->modulator(codec, buffer->buffer);
         p->free(codec);
         NRF_LOG_INFO("load lf em410x%s data finish.", type == TAG_TYPE_EM410X_ELECTRA ? " electra" : "");
@@ -240,8 +241,9 @@ int lf_tag_data_loadcb(tag_specific_type_t type, tag_data_buffer_t *buffer) {
     }
 
     if (type == TAG_TYPE_HID_PROX && buffer->length >= LF_HIDPROX_TAG_ID_SIZE) {
-        m_tag_type = type;
         void *codec = hidprox.alloc();
+        if (!codec) return 0;
+        m_tag_type = type;
         m_pwm_seq = hidprox.modulator(codec, buffer->buffer);
         hidprox.free(codec);
         NRF_LOG_INFO("load lf hidprox data finish.");
@@ -249,8 +251,9 @@ int lf_tag_data_loadcb(tag_specific_type_t type, tag_data_buffer_t *buffer) {
     }
 
     if (type == TAG_TYPE_IOPROX && buffer->length >= LF_IOPROX_TAG_ID_SIZE) {
-        m_tag_type = type;
         void *codec = ioprox.alloc();
+        if (!codec) return 0;
+        m_tag_type = type;
         m_pwm_seq = ioprox.modulator(codec, buffer->buffer);
         ioprox.free(codec);
         NRF_LOG_INFO("load lf ioprox data finish.");
@@ -265,8 +268,9 @@ int lf_tag_data_loadcb(tag_specific_type_t type, tag_data_buffer_t *buffer) {
     }
 
     if (type == TAG_TYPE_PAC && buffer->length >= LF_PAC_TAG_ID_SIZE) {
-        m_tag_type = type;
         void *codec = pac.alloc();
+        if (!codec) return 0;
+        m_tag_type = type;
         m_pwm_seq = pac.modulator(codec, buffer->buffer);
         pac.free(codec);
         NRF_LOG_INFO("load lf pac data finish.");
@@ -274,8 +278,9 @@ int lf_tag_data_loadcb(tag_specific_type_t type, tag_data_buffer_t *buffer) {
     }
 
     if (type == TAG_TYPE_JABLOTRON && buffer->length >= LF_JABLOTRON_TAG_ID_SIZE) {
-        m_tag_type = type;
         void *codec = jablotron.alloc();
+        if (!codec) return 0;
+        m_tag_type = type;
         m_pwm_seq = jablotron.modulator(codec, buffer->buffer);
         jablotron.free(codec);
         NRF_LOG_INFO("load lf jablotron data finish.");
@@ -283,8 +288,9 @@ int lf_tag_data_loadcb(tag_specific_type_t type, tag_data_buffer_t *buffer) {
     }
 
     if (type == TAG_TYPE_IDTECK && buffer->length >= LF_IDTECK_TAG_ID_SIZE) {
-        m_tag_type = type;
         void *codec = idteck.alloc();
+        if (!codec) return 0;
+        m_tag_type = type;
         m_pwm_seq = idteck.modulator(codec, buffer->buffer);
         idteck.free(codec);
         NRF_LOG_INFO("load lf idteck data finish.");
@@ -292,8 +298,9 @@ int lf_tag_data_loadcb(tag_specific_type_t type, tag_data_buffer_t *buffer) {
     }
 
     if (type == TAG_TYPE_PARADOX && buffer->length >= LF_PARADOX_TAG_ID_SIZE) {
-        m_tag_type = type;
         void *codec = paradox.alloc();
+        if (!codec) return 0;
+        m_tag_type = type;
         m_pwm_seq = paradox.modulator(codec, buffer->buffer);
         paradox.free(codec);
         NRF_LOG_INFO("load lf paradox data finish.");
@@ -301,8 +308,9 @@ int lf_tag_data_loadcb(tag_specific_type_t type, tag_data_buffer_t *buffer) {
     }
 
     if (type == TAG_TYPE_FARPOINTE_PYRAMID && buffer->length >= LF_PYRAMID_TAG_ID_SIZE) {
-        m_tag_type = type;
         void *codec = pyramid.alloc();
+        if (!codec) return 0;
+        m_tag_type = type;
         m_pwm_seq = pyramid.modulator(codec, buffer->buffer);
         pyramid.free(codec);
         NRF_LOG_INFO("load lf pyramid data finish.");
@@ -310,8 +318,9 @@ int lf_tag_data_loadcb(tag_specific_type_t type, tag_data_buffer_t *buffer) {
     }
 
     if (type == TAG_TYPE_INDALA && buffer->length >= LF_INDALA_TAG_ID_SIZE) {
-        m_tag_type = type;
         void *codec = indala.alloc();
+        if (!codec) return 0;
+        m_tag_type = type;
         m_pwm_seq = indala.modulator(codec, buffer->buffer);
         indala.free(codec);
         NRF_LOG_INFO("load lf indala data finish.");

@@ -246,14 +246,14 @@ bool picopass_session_handle(const iso15693_frame_t *frame, nfcv_reply_t *respon
         const uint8_t *rmac_rx = rx + 5;
         record_mac(nr, rmac_rx);
 
-        bool key_ok = using_kc ? kc_valid : kd_valid;
+        auth_key = 0;
+        if (!(using_kc ? kc_valid : kd_valid)) return false;
         const uint8_t *div_key = using_kc ? (image_mem + 4u * 8u) : (image_mem + 3u * 8u);
         picopass_cipher_state_t st = using_kc ? state_kc : state_kd;
         uint8_t expected_rmac[4], tmac[4];
         picopass_do_both_mac_2(st, nr, expected_rmac, tmac, div_key);
 
-        if (key_ok && memcmp(expected_rmac, rmac_rx, 4) != 0) {
-            if (using_kc) auth_key = 0;
+        if (memcmp(expected_rmac, rmac_rx, 4) != 0) {
             return false;
         }
         auth_key = using_kc ? 4u : 3u;

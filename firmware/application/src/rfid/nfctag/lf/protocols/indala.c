@@ -27,6 +27,7 @@ typedef struct {
 
 static indala_codec *indala_alloc(void) {
     indala_codec *d = malloc(sizeof(indala_codec));
+    if (!d) return NULL;
     memset(d->data, 0, INDALA_DATA_SIZE);
     return d;
 }

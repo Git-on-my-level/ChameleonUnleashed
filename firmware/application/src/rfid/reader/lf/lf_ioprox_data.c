@@ -84,6 +84,7 @@ bool ioprox_read(uint8_t *data, uint8_t format_hint, uint32_t timeout_ms) {
     bool       ok    = false;
 
     codec = ioprox.alloc();
+    if (!codec) return false;
     ioprox.decoder.start(codec, format_hint);
 
     cb_init(&cb, LF_ADC_BUFFER_SIZE, sizeof(uint16_t));

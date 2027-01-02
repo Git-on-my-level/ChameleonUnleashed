@@ -190,6 +190,7 @@ uint32_t fds_hash_bytes(uint32_t,const uint8_t *,size_t);
                 'fds_lookup', 'fds_is_exists', 'read_descriptor', 'fds_read_result', 'fds_read_journal_candidate',
                 'fds_read_sync', 'descriptor_matches', 'fds_record_matches', 'fds_create_sync', 'fds_ensure_journal',
                 'fds_write_sync', 'fds_create_tracked', 'fds_check_creation', 'delete_unique', 'fds_delete_sync', 'fds_delete_existing', 'fds_restore_journaled')))
+            (directory/'app_util_platform.h').write_text('#define CRITICAL_REGION_ENTER() {\n#define CRITICAL_REGION_EXIT() }\n')
             (directory/'nrf_log.h').write_text('#define NRF_LOG_MODULE_REGISTER()\n#define NRF_LOG_ERROR(...) ((void)0)\n#define NRF_LOG_INFO(...) ((void)0)\n')
             for name in ['nrf_log_ctrl.h', 'nrf_log_default_backends.h']:
                 (directory / name).write_text('')
@@ -266,7 +267,6 @@ bool is_slot_enabled(uint8_t,tag_sense_type_t);
             'connection_end','reset_transport','tud_event_hook_cb','tud_mount_cb',
             'tud_cdc_line_state_cb','tud_umount_cb','usb_cdc_write','usb_cdc_tx_ready',
             'usb_cdc_tearoff_end','usb_poll'])
-        callbacks+='\n'+function(ble,'nus_data_response')
         callbacks+='\n'+function((ROOT/'firmware/application/src/app_cmd.c').read_text(),'auto_response_data')
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / 'lifecycle.c'
@@ -277,18 +277,27 @@ bool is_slot_enabled(uint8_t,tag_sense_type_t);
                 '-I',str(ROOT/'firmware/application/src'),str(source),
                 str(ROOT/'firmware/application/src/usb_tearoff.c'),'-o',str(binary)],check=True)
             subprocess.run([str(binary)],check=True)
+            callbacks='\n'.join(function(ble,name) for name in [
+                'nus_connected','is_nus_working','nus_data_handler','nus_send_frame',
+                'nus_data_response','ble_stream_response'])
+            fixture=(ROOT/'resource/tools/tests/nus_transport.c').read_text()
+            source.write_text(fixture.replace('/* PRODUCTION_CALLBACKS */',callbacks))
+            self._run_dataframe_fixture(Path(tmp),source)
 
     def test_fragmented_transports_and_disconnect(self):
         with tempfile.TemporaryDirectory() as tmp:
-            directory=Path(tmp)
-            (directory/'nrf_log.h').write_text('#define NRF_LOG_MODULE_REGISTER()\n#define NRF_LOG_ERROR(...) ((void)0)\n#define NRF_LOG_INFO(...) ((void)0)\n')
-            for name in ['nrf_log_ctrl.h', 'nrf_log_default_backends.h']:
-                (directory / name).write_text('')
-            binary=directory/'test'
-            subprocess.run(['cc','-std=c11','-Wall','-Werror','-fsanitize=address,undefined',
-                '-I',str(directory),'-I',str(ROOT/'firmware/application/src'),'-I',str(ROOT/'firmware/common'),'-I',str(ROOT/'firmware/application/src/utils'),
-                str(ROOT/'resource/tools/tests/dataframe.c'),str(ROOT/'firmware/application/src/utils/dataframe.c'),'-o',str(binary)],check=True)
-            subprocess.run([str(binary)],check=True)
+            self._run_dataframe_fixture(Path(tmp),ROOT/'resource/tools/tests/dataframe.c')
+
+    def _run_dataframe_fixture(self,directory,source):
+        (directory/'app_util_platform.h').write_text('#define CRITICAL_REGION_ENTER() {\n#define CRITICAL_REGION_EXIT() }\n')
+        (directory/'nrf_log.h').write_text('#define NRF_LOG_MODULE_REGISTER()\n#define NRF_LOG_ERROR(...) ((void)0)\n#define NRF_LOG_INFO(...) ((void)0)\n')
+        for name in ['nrf_log_ctrl.h', 'nrf_log_default_backends.h']:
+            (directory / name).write_text('')
+        binary=directory/'test'
+        subprocess.run(['cc','-std=c11','-Wall','-Werror','-fsanitize=address,undefined',
+            '-I',str(directory),'-I',str(ROOT/'firmware/application/src'),'-I',str(ROOT/'firmware/common'),'-I',str(ROOT/'firmware/application/src/utils'),
+            str(source),str(ROOT/'firmware/application/src/utils/dataframe.c'),'-o',str(binary)],check=True)
+        subprocess.run([str(binary)],check=True)
 
     def test_usb_serial_network_identity_and_rndis(self):
         tiny=ROOT/'.cache/web/deps/tinyusb'
@@ -349,6 +358,7 @@ bool is_slot_enabled(uint8_t,tag_sense_type_t);
             (directory/'web_assets.h').write_text(
                 '#include <string.h>\n#define WEB_RESOURCE_CONNECT "\'self\' ' + origin + '"\n'
                 'static const unsigned char page[]={1,2};\ntypedef struct { const char *type; const unsigned char *bytes; size_t size; } web_asset_t;\nstatic const web_asset_t *web_asset_find(const char *uri){static const web_asset_t page_asset={"text/html; charset=utf-8",page,2};return (!strcmp(uri,"/") || !strcmp(uri,"/update.html"))?&page_asset:NULL;}\n')
+            (directory/'app_util_platform.h').write_text('#define CRITICAL_REGION_ENTER() {\n#define CRITICAL_REGION_EXIT() }\n')
             (directory/'nrf_log.h').write_text('#define NRF_LOG_MODULE_REGISTER()\n#define NRF_LOG_ERROR(...) ((void)0)\n#define NRF_LOG_INFO(...) ((void)0)\n')
             for name in ('nrf_log_ctrl.h', 'nrf_log_default_backends.h'):
                 (directory/name).write_text('')

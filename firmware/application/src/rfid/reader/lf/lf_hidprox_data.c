@@ -39,6 +39,7 @@ static void uninit_hidprox_hw(void) {
 
 bool hidprox_read(uint8_t *data, uint8_t format_hint, uint32_t timeout_ms) {
     void *codec = hidprox.alloc();
+    if (!codec) return false;
     hidprox.decoder.start(codec, format_hint);
 
     cb_init(&cb, LF_ADC_BUFFER_SIZE, sizeof(uint16_t));
