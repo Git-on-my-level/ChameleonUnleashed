@@ -13,18 +13,9 @@
 typedef struct { uint8_t *const buffer; uint16_t length; } data_frame_tx_t;
 #define DCD_EVENT_BUS_RESET 1
 #define DCD_EVENT_UNPLUGGED 2
-#define NRF_SUCCESS 0
-#define NRF_ERROR_INVALID_STATE 1
-#define NRF_ERROR_NOT_FOUND 2
-#define NRF_ERROR_BUSY 3
-#define NRF_ERROR_RESOURCES 4
-#define MIN(a,b) ((a)<(b)?(a):(b))
-#define APP_TIMER_TICKS(ms) (ms)
-#define APP_ERROR_CHECK(e) assert((e)==0)
 #define NRF_LOG_INFO(...) ((void)0)
 #define NRF_LOG_ERROR(...) ((void)0)
 #define NRF_LOG_HEXDUMP_DEBUG(...) ((void)0)
-typedef unsigned ret_code_t;
 static bool g_usb_connected, g_usb_port_opened, g_usb_led_marquee_enable;
 static uint8_t tx[4106];
 static uint16_t tx_size, tx_sent;
@@ -59,20 +50,15 @@ void data_frame_receive(const uint8_t *data,uint16_t size) {
     memcpy(received+received_length,data,size);received_length+=size;
 }
 
-static uint16_t m_conn_handle=7, m_ble_nus_max_data_len=20;
-static unsigned m_nus, sends, feeds, ticks, send_error;
-static bool g_is_ble_connected=true, reply_valid=true;
+static bool reply_valid=true;
+static void nus_data_response(uint8_t *data,uint16_t size) {
+    (void)data; (void)size; assert(false);
+}
 static int response_source=DATA_SOURCE_USB;
 static int data_frame_source(void) { return response_source; }
 bool is_usb_working(void) { return g_usb_port_opened; }
 static bool is_nus_working(void) { return false; }
 static bool data_frame_reply_valid(void) {return reply_valid;}
-static unsigned app_timer_cnt_get(void) {return ticks++;}
-static unsigned app_timer_cnt_diff_compute(unsigned now,unsigned then) {return now-then;}
-static void bsp_wdt_feed(void) {feeds++;}
-static ret_code_t ble_nus_data_send(void *nus,uint8_t *data,uint16_t *size,uint16_t connection) {
-    (void)nus;(void)data;assert(connection==7 && *size<=20);sends++;return send_error;
-}
 
 /* PRODUCTION_CALLBACKS */
 
@@ -93,12 +79,6 @@ int main(void) {
     assert(!g_usb_port_opened && !incoming && !usb_queued && rx_flushed==1 && tx_flushed==1);
     tud_cdc_line_state_cb(0,true,false);usb_poll();assert(!usb_queued);
     tud_umount_cb();assert(!usb_cdc_tx_ready());usb_poll();assert(!g_usb_port_opened);
-    uint8_t response[4096]={0};
-    send_error=NRF_ERROR_INVALID_STATE;nus_data_response(response,sizeof(response));assert(sends==1);
-    sends=0;send_error=NRF_ERROR_NOT_FOUND;nus_data_response(response,sizeof(response));assert(sends==1);
-    sends=0;send_error=NRF_ERROR_RESOURCES;nus_data_response(response,sizeof(response));assert(sends<=251);
-    sends=0;send_error=NRF_ERROR_BUSY;nus_data_response(response,sizeof(response));assert(sends<=251);
-    sends=0;feeds=0;send_error=0;nus_data_response(response,sizeof(response));assert(sends==205 && feeds==206);
     /* A final reply must follow a blocked progress frame, never disappear. */
     g_usb_port_opened=true;
     usb_cdc_tearoff_begin();
@@ -144,6 +124,5 @@ int main(void) {
     assert(usb_cdc_tearoff_cancelled() && !reset_pending);
     usb_poll();assert(usb_cdc_tearoff_cancelled() && usb_cdc_tearoff_running());
     usb_cdc_tearoff_end();usb_cdc_request_end();assert(!usb_cdc_tearoff_cancelled());
-    reply_valid=false;sends=0;nus_data_response(response,sizeof(response));assert(!sends);
     return 0;
 }

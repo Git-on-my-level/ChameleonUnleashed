@@ -2,6 +2,7 @@
 #include "netdata.h"
 #include "usb_main.h"
 #include "data_cmd.h"
+#include "app_util_platform.h"
 #include <stddef.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -13,9 +14,18 @@
 NRF_LOG_MODULE_REGISTER();
 
 typedef struct {
-    netdata_frame_raw_t buffer;
     uint16_t position, command, status, length;
-    atomic_bool complete, processing;
+    atomic_bool complete;
+} frame_state_t;
+
+typedef struct {
+    frame_state_t current, pending;
+    uint8_t buffer[sizeof(netdata_frame_raw_t)];
+    /* Hold one additional request, up to one maximum NUS write, while
+     * the current frame belongs to the foreground handler. */
+    uint8_t pending_buffer[244];
+    atomic_bool processing;
+    bool overflow;
 } receiver_t;
 static receiver_t receivers[DATA_SOURCE_COUNT];
 static data_source_t processing_source;
@@ -36,12 +46,14 @@ bool data_frame_reply_valid(void) {
 
 bool data_frame_usb_pending(uint16_t command) {
     receiver_t *rx = &receivers[DATA_SOURCE_USB];
-    return rx->complete && rx->command == command;
+    return (rx->current.complete && rx->current.command == command) ||
+           (!rx->overflow && rx->pending.complete && rx->pending.command == command);
 }
 
 bool data_frame_usb_inside_frame(void) {
     receiver_t *rx = &receivers[DATA_SOURCE_USB];
-    return rx->position > 0 && !rx->complete && !rx->processing;
+    frame_state_t *frame = rx->current.complete ? &rx->pending : &rx->current;
+    return frame->position > 0 && !frame->complete;
 }
 
 void data_frame_invalidate(data_source_t source) {
@@ -53,9 +65,9 @@ void data_frame_disconnect(data_source_t source) {
     if (source >= DATA_SOURCE_COUNT) return;
     data_frame_invalidate(source);
     receiver_t *rx = &receivers[source];
-    if (rx->processing) return;
-    rx->complete = false;
-    rx->position = 0;
+    rx->pending = (frame_state_t){0};
+    rx->overflow = false;
+    if (!rx->processing) rx->current = (frame_state_t){0};
 }
 
 static uint8_t compute_lrc(uint8_t *buf, uint16_t bufsize) {
@@ -126,117 +138,101 @@ void data_frame_receive(const uint8_t *data, uint16_t length) {
     data_frame_receive_from(DATA_SOURCE_USB, data, length);
 }
 
+static void receive_byte(frame_state_t *frame, uint8_t *buffer, uint8_t value) {
+    uint16_t offset = frame->position++;
+    buffer[offset] = value;
+    if (offset == offsetof(netdata_frame_preamble_t, sof)) {
+        if (value != NETDATA_FRAME_SOF) frame->position = 0;
+    } else if (offset == offsetof(netdata_frame_preamble_t, lrc1)) {
+        if (value != compute_lrc(buffer, offset)) {
+            /* This byte could itself start the next frame. */
+            frame->position = value == NETDATA_FRAME_SOF ? 1 : 0;
+        }
+    } else if (offset == offsetof(netdata_frame_preamble_t, lrc2)) {
+        netdata_frame_preamble_t header;
+        memcpy(&header, buffer, sizeof(header));
+        frame->length = U16NTOHS(header.len);
+        if (value != compute_lrc(buffer, offset) || frame->length > NETDATA_MAX_DATA_LENGTH) {
+            frame->position = 0;
+            return;
+        }
+        frame->command = U16NTOHS(header.cmd);
+        frame->status = U16NTOHS(header.status);
+    } else if (offset == sizeof(netdata_frame_preamble_t) + frame->length) {
+        if (value == compute_lrc(buffer + sizeof(netdata_frame_preamble_t), frame->length))
+            frame->complete = true;
+        else
+            frame->position = 0;
+    }
+}
+
 void data_frame_receive_from(data_source_t source, const uint8_t *data, uint16_t length) {
     if (source >= DATA_SOURCE_COUNT || (!data && length)) return;
     receiver_t *rx = &receivers[source];
-    // buffer wait process
-    if (rx->complete || rx->processing) {
-        NRF_LOG_ERROR("Data frame wait process.");
-        return;
-    }
-    // buffer overflow
-    if (rx->position + length > sizeof(rx->buffer)) {
-        NRF_LOG_ERROR("Data frame wait overflow.");
-        rx->position = 0;
-        return;
-    }
-    // frame process
-    for (int i = 0; i < length; i++) {
-        // copy to buffer
-        ((uint8_t *)(&rx->buffer))[rx->position] = data[i];
-        if (rx->position == offsetof(netdata_frame_preamble_t, sof)) {
-            if (rx->buffer.pre.sof != NETDATA_FRAME_SOF) {
-                // not sof byte
-                NRF_LOG_ERROR("Data frame no sof byte.");
-                rx->position = 0;
-                return;
-            }
-        } else if (rx->position == offsetof(netdata_frame_preamble_t, lrc1)) {
-            if (rx->buffer.pre.lrc1 != compute_lrc((uint8_t *)&rx->buffer.pre, offsetof(netdata_frame_preamble_t, lrc1))) {
-                // not sof lrc byte
-                NRF_LOG_ERROR("Data frame sof lrc error.");
-                rx->position = 0;
-                return;
-            }
-        } else if (rx->position == offsetof(netdata_frame_preamble_t, lrc2)) {  // frame head lrc
-            if (rx->buffer.pre.lrc2 != compute_lrc((uint8_t *)&rx->buffer.pre, offsetof(netdata_frame_preamble_t, lrc2))) {
-                // frame head lrc error
-                NRF_LOG_ERROR("Data frame head lrc error.");
-                rx->position = 0;
-                return;
-            }
-            // frame head complete, cache info
-            rx->command = U16NTOHS(rx->buffer.pre.cmd);
-            rx->status = U16NTOHS(rx->buffer.pre.status);
-            rx->length = U16NTOHS(rx->buffer.pre.len);
-            NRF_LOG_INFO("Data frame data length %d.", rx->length);
-            // check data length
-            if (rx->length > NETDATA_MAX_DATA_LENGTH) {
-                NRF_LOG_ERROR("Data frame data length larger than max.");
-                rx->position = 0;
-                return;
-            }
-        } else if (rx->position >= offsetof(netdata_frame_raw_t, data)) {   // frame data
-            // check all data ready.
-            if (rx->position == (sizeof(netdata_frame_preamble_t) + rx->length)) {
-                netdata_frame_postamble_t *rx_post = (netdata_frame_postamble_t *)((uint8_t *)&rx->buffer + sizeof(netdata_frame_preamble_t) + rx->length);
-                if (rx_post->lrc3 == compute_lrc((uint8_t *)&rx->buffer.data, rx->length)) {
-                    // ok, lrc for data is check success.
-                    // and we are receive completed
-                    rx->complete = true;
-                    // NRF_LOG_INFO("RX Data frame: cmd = 0x%04x (%i), status = 0x%04x, length = %d%s", rx->command, rx->command, rx->status, rx->length, rx->length > 0 ? ", data =" : "");
-                    // if (rx->length > 0) {
-                    //     NRF_LOG_HEXDUMP_INFO(m_data_buffer, rx->length);
-                    // }
-                } else {
-                    // data frame lrc error
-                    NRF_LOG_ERROR("Data frame finally lrc error.");
-                    rx->position = 0;
-                }
-                return;
-            }
+    for (uint16_t i = 0; i < length; i++) {
+        if (!rx->current.complete) {
+            receive_byte(&rx->current, rx->buffer, data[i]);
+        } else if (!rx->pending.complete && rx->pending.position < sizeof(rx->pending_buffer)) {
+            receive_byte(&rx->pending, rx->pending_buffer, data[i]);
+        } else {
+            /* Never splice later bytes onto a lost fragment. Finish the
+             * active command before invalidating the queued work. */
+            rx->overflow = true;
+            return;
         }
-        // index update
-        rx->position++;
     }
 }
 
-/**
- * @brief After the data packet processing, when the received data forms a complete frame,
- *         This function will be distributed processing tasks through this function, which will be adjusted to notify the data processing of the data
- * If the data processing is time -consuming operation, you need to put this function in the main loop to call
- */
-static void process_source(data_source_t source) {
+static bool process_source(data_source_t source, bool control_only) {
     receiver_t *rx = &receivers[source];
-    if (!rx->complete || rx->processing || (source == DATA_SOURCE_USB && !usb_cdc_tx_ready())) return;
-    uint32_t generation = generations[source];
-    rx->processing = true;
-    if (!rx->complete || generation != generations[source] ||
-        (source == DATA_SOURCE_USB && !usb_cdc_tx_ready())) {
-        rx->processing = false;
-        return;
+    if (!rx->current.complete || rx->processing || (source == DATA_SOURCE_USB && !usb_cdc_tx_ready()))
+        return false;
+
+    /* BLE delivery and disconnect run in interrupt context. Claim the frame
+     * and its generation together, but never run a handler with IRQs masked. */
+    bool claimed = false;
+    CRITICAL_REGION_ENTER();
+    if (rx->current.complete && (!control_only || rx->current.command == DATA_CMD_WEB_API) &&
+        (source != DATA_SOURCE_USB || usb_cdc_tx_ready())) {
+        rx->processing = true;
+        processing_source = source;
+        processing_generation = generations[source];
+        claimed = true;
     }
-    processing_source = source;
-    processing_generation = generation;
+    CRITICAL_REGION_EXIT();
+    if (!claimed) return false;
+
     if (m_frame_process_cbk) {
-        m_frame_process_cbk(rx->command, rx->status, rx->length,
-            rx->length ? rx->buffer.data : NULL);
+        m_frame_process_cbk(rx->current.command, rx->current.status, rx->current.length,
+            rx->current.length ? rx->buffer + sizeof(netdata_frame_preamble_t) : NULL);
     }
-    rx->position = 0;
-    rx->complete = false;
+
+    CRITICAL_REGION_ENTER();
+    if (rx->overflow) {
+        data_frame_invalidate(source);
+        rx->current = (frame_state_t){0};
+        rx->overflow = false;
+    } else {
+        memcpy(rx->buffer, rx->pending_buffer, rx->pending.position);
+        rx->current = rx->pending;
+    }
+    rx->pending = (frame_state_t){0};
     rx->processing = false;
+    CRITICAL_REGION_EXIT();
+    return true;
 }
 
 void data_frame_process(void) {
-    for (data_source_t source = DATA_SOURCE_USB; source < DATA_SOURCE_COUNT; source++)
-        process_source(source);
+    for (data_source_t source = DATA_SOURCE_USB; source < DATA_SOURCE_COUNT; source++) {
+        /* Drain at most one follow-up per pass so neither source can starve the other. */
+        if (process_source(source, false)) process_source(source, false);
+    }
 }
 
 void data_frame_process_ble_control(void) {
     for (data_source_t source = DATA_SOURCE_USB; source < DATA_SOURCE_COUNT; source++)
         if (receivers[source].processing) return;
-    receiver_t *rx = &receivers[DATA_SOURCE_BLE];
-    if (rx->complete && rx->command == DATA_CMD_WEB_API) process_source(DATA_SOURCE_BLE);
+    process_source(DATA_SOURCE_BLE, true);
 }
 
 /**

@@ -95,6 +95,7 @@ BLE_ADVERTISING_DEF(m_advertising);                                             
 uint16_t          batt_lvl_in_milli_volts = 0;
 uint8_t           percentage_batt_lvl = 0;
 static bool rf_only_boot;
+static volatile bool nus_blocked;
 static uint16_t   m_conn_handle          = BLE_CONN_HANDLE_INVALID;                 /**< Handle of the current connection. */
 static uint16_t   m_ble_nus_max_data_len = BLE_GATT_ATT_MTU_DEFAULT - 3;            /**< Maximum length of data (in bytes) that can be transmitted to the peer by the Nordic UART service module. */
 lf_adc_callback_t m_lf_adc_callback      = NULL;
@@ -220,6 +221,17 @@ static void on_bas_evt(ble_bas_t *p_bas, ble_bas_evt_t *p_evt) {
     }
 }
 
+static void nus_connected(uint16_t connection) {
+    /* A new peer may reuse the same handle with a smaller MTU. */
+    m_conn_handle = connection;
+    m_ble_nus_max_data_len = BLE_GATT_ATT_MTU_DEFAULT - 3;
+    nus_blocked = false;
+}
+
+bool is_nus_working(void) {
+    return g_is_ble_connected && !nus_blocked;
+}
+
 /**@brief Function for handling the data from the Nordic UART Service.
  *
  * @details This function will process the data received from the Nordic UART BLE Service
@@ -228,7 +240,7 @@ static void on_bas_evt(ble_bas_t *p_bas, ble_bas_evt_t *p_evt) {
  */
 /**@snippet [Handling the data received over BLE] */
 static void nus_data_handler(ble_nus_evt_t *p_evt) {
-    if (p_evt->type == BLE_NUS_EVT_RX_DATA) {
+    if (p_evt->type == BLE_NUS_EVT_RX_DATA && is_nus_working() && p_evt->conn_handle == m_conn_handle) {
         NRF_LOG_DEBUG("Received data from BLE NUS.");
         NRF_LOG_HEXDUMP_DEBUG(p_evt->params.rx_data.p_data, p_evt->params.rx_data.length);
         data_frame_receive_from(DATA_SOURCE_BLE, p_evt->params.rx_data.p_data, p_evt->params.rx_data.length);
@@ -240,63 +252,57 @@ uint16_t ble_nus_payload_limit(void) {
     return m_ble_nus_max_data_len;
 }
 
+static bool nus_send_frame(uint8_t *data, uint16_t length, uint32_t generation, bool stream) {
+    const uint16_t connection = m_conn_handle;
+    uint16_t sent = 0;
+    uint32_t progress = app_timer_cnt_get();
+    bsp_wdt_feed();
+    while (sent < length) {
+        uint16_t count = MIN(m_ble_nus_max_data_len, length - sent);
+        ret_code_t result = NRF_ERROR_INVALID_STATE;
+        /* The handle can be recycled. Keep each admission check and its
+         * SoftDevice call together, never the backpressure wait. */
+        CRITICAL_REGION_ENTER();
+        if (is_nus_working() && m_conn_handle == connection && data_frame_generation(DATA_SOURCE_BLE) == generation)
+            result = ble_nus_data_send(&m_nus, data + sent, &count, connection);
+        CRITICAL_REGION_EXIT();
+        if (result == NRF_SUCCESS) {
+            if (!count) break;
+            sent += count;
+            progress = app_timer_cnt_get();
+            bsp_wdt_feed();
+        } else if (result == NRF_ERROR_BUSY || result == NRF_ERROR_RESOURCES) {
+            if (app_timer_cnt_diff_compute(app_timer_cnt_get(), progress) >= APP_TIMER_TICKS(250)) break;
+        } else {
+            if (!stream && result != NRF_ERROR_INVALID_STATE && result != NRF_ERROR_NOT_FOUND)
+                APP_ERROR_CHECK(result);
+            break;
+        }
+    }
+    if (sent == length) return true;
+    if (!sent && !stream) return false;
+
+    /* GAP disconnect is asynchronous and may fail. Retire the parser and
+     * block both directions before asking GAP to close this specific link. */
+    CRITICAL_REGION_ENTER();
+    if (is_nus_working() && m_conn_handle == connection && data_frame_generation(DATA_SOURCE_BLE) == generation) {
+        nus_blocked = true;
+        data_frame_disconnect(DATA_SOURCE_BLE);
+        web_session_disconnect(API_SOURCE_BLE);
+        (void)sd_ble_gap_disconnect(connection, BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION);
+    }
+    CRITICAL_REGION_EXIT();
+    return false;
+}
+
 void nus_data_response(uint8_t *p_data, uint16_t length) {
     NRF_LOG_INFO("BLE nus service response data length: %d", length);
     NRF_LOG_HEXDUMP_DEBUG(p_data, length);
-
-    ret_code_t err_code;
-    const uint16_t connection = m_conn_handle;
-    if (!data_frame_reply_valid()) return;
-    uint16_t remain = length;
-    uint16_t count = 0;
-    uint32_t progress = app_timer_cnt_get();
-    bsp_wdt_feed();
-    do {
-        remain = MIN(m_ble_nus_max_data_len, remain);
-        err_code = ble_nus_data_send(&m_nus, p_data + count, &remain, connection);
-        // NRF_LOG_INFO("Data send length(amount): %d", remain);
-        if (err_code == NRF_SUCCESS) {
-            count += remain;
-            remain = length - count;
-            progress = app_timer_cnt_get();
-            bsp_wdt_feed();
-        }
-        // NRF_LOG_INFO("Data send length(count): %d", count);
-        if (err_code == NRF_ERROR_INVALID_STATE || err_code == NRF_ERROR_NOT_FOUND) return;
-        if (err_code == NRF_ERROR_BUSY || err_code == NRF_ERROR_RESOURCES) {
-            if (app_timer_cnt_diff_compute(app_timer_cnt_get(), progress) >= APP_TIMER_TICKS(250)) return;
-        } else {
-            APP_ERROR_CHECK(err_code);
-        }
-
-    } while (count != length && g_is_ble_connected && m_conn_handle == connection && data_frame_reply_valid());
-}
-
-bool is_nus_working(void) {
-    return g_is_ble_connected;
+    (void)nus_send_frame(p_data, length, data_frame_request_generation(), false);
 }
 
 bool ble_stream_response(uint8_t *data, uint16_t length) {
-    uint16_t connection = m_conn_handle, sent = 0;
-    uint32_t progress = app_timer_cnt_get();
-    while (sent < length && g_is_ble_connected && m_conn_handle == connection) {
-        uint16_t count = MIN(m_ble_nus_max_data_len, length - sent);
-        ret_code_t result = ble_nus_data_send(&m_nus, data + sent, &count, connection);
-        if (result == NRF_SUCCESS) {
-            sent += count; progress = app_timer_cnt_get();
-        } else if (result != NRF_ERROR_RESOURCES && result != NRF_ERROR_BUSY) {
-            goto failed;
-        } else if (app_timer_cnt_diff_compute(app_timer_cnt_get(), progress) >= APP_TIMER_TICKS(250)) {
-            goto failed;
-        }
-        bsp_wdt_feed();
-    }
-    return sent == length;
-failed:
-    /* A partial frame cannot be followed by another reply on the same stream. */
-    if (g_is_ble_connected && m_conn_handle == connection)
-        (void)sd_ble_gap_disconnect(connection, BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION);
-    return false;
+    return nus_send_frame(data, length, data_frame_generation(DATA_SOURCE_BLE), true);
 }
 
 /**@brief Function for handling Queued Write Module errors.
@@ -495,11 +501,8 @@ static void ble_evt_handler(ble_evt_t const *p_ble_evt, void *p_context) {
     switch (p_ble_evt->header.evt_id) {
         case BLE_GAP_EVT_CONNECTED:
             sleep_timer_stop();
-            /* The next peer may negotiate a smaller MTU than its predecessor. */
-            m_ble_nus_max_data_len = BLE_GATT_ATT_MTU_DEFAULT - 3;
-
             NRF_LOG_INFO("Connected");
-            m_conn_handle = p_ble_evt->evt.gap_evt.conn_handle;
+            nus_connected(p_ble_evt->evt.gap_evt.conn_handle);
             link_params = p_ble_evt->evt.gap_evt.params.connected.conn_params;
             link_min = MIN_CONN_INTERVAL; link_max = MAX_CONN_INTERVAL;
             link_tx_phy = link_rx_phy = BLE_GAP_PHY_1MBPS;

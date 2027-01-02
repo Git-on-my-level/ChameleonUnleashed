@@ -196,6 +196,24 @@ nfc_tag_14a_coll_res_reference_t *nfc_tag_seos_get_coll_res(void) {
 /*  State handler (called from NFCT ISR on each received frame)        */
 /* ------------------------------------------------------------------ */
 
+// One-byte tags with short or 0x81 lengths. Do not advance on malformed input.
+static bool seos_next_tlv(uint8_t *bytes, uint16_t size, uint16_t *offset,
+                          uint8_t *tag, uint8_t *length, uint8_t **value) {
+    uint16_t pos = *offset;
+    if (pos > size || size - pos < 2) return false;
+    *tag = bytes[pos++];
+    uint8_t len = bytes[pos++];
+    if (len & 0x80) {
+        if (len != 0x81 || pos == size) return false;
+        len = bytes[pos++];
+    }
+    if (len > size - pos) return false;
+    *length = len;
+    *value = bytes + pos;
+    *offset = pos + len;
+    return true;
+}
+
 static void nfc_tag_seos_state_handler(uint8_t *data, uint16_t szBytes) {
     // Only continue if we have a full APDU ready
     if (!nfc_tag_14a_4_base_handler(&m_tcl_session_state, data, szBytes)) return;
@@ -204,6 +222,9 @@ static void nfc_tag_seos_state_handler(uint8_t *data, uint16_t szBytes) {
     m_tcl_session_state.m_resp_len = 0;
 
     uint8_t apdu_status[2] = {0x6A, 0x82}; // Default: Not Found
+
+    const uint16_t frame_len = m_tcl_session_state.m_apdu_len;
+    if (frame_len < 5 || receivedCmd[4] > frame_len - 5) goto malformed;
 
     // Calculated block size
     const uint8_t bs = block_size(m_tag_information->encr_alg);
@@ -254,27 +275,16 @@ static void nfc_tag_seos_state_handler(uint8_t *data, uint16_t szBytes) {
             bool selected_oid = false;
 
             // Check all requested OIDs and see if we support any
-            uint8_t tlv_offset = 0;
-            while (tlv_offset + 2 <= received_tlv_len) {
-
-                uint8_t tag = received_tlv[tlv_offset++];
-
-                uint8_t length = received_tlv[tlv_offset++];
-
-                NRF_LOG_DEBUG("Seos: Checking OID @ off=%d, T=%02X L=%d", tlv_offset, tag, length);
-
-                if (length > received_tlv_len - tlv_offset) {
-                    break;
-                }
-
-                uint8_t *value = &received_tlv[tlv_offset];
+            uint16_t tlv_offset = 0;
+            while (tlv_offset < received_tlv_len) {
+                uint8_t tag, length, *value;
+                if (!seos_next_tlv(received_tlv, received_tlv_len, &tlv_offset,
+                                   &tag, &length, &value)) goto malformed;
                 if (tag == 0x06) {
                     if (length == m_tag_information->oid_len && memcmp(value, m_tag_information->oid, length) == 0) {
                         selected_oid = true;
-                        break;
                     }
                 }
-                tlv_offset += length;
             }
             NRF_LOG_DEBUG("Seos: Selected OID? %d", selected_oid);
 
@@ -355,6 +365,8 @@ static void nfc_tag_seos_state_handler(uint8_t *data, uint16_t szBytes) {
             // Should be a TLV structure with the OID stored in tag 0x16
             uint8_t *received_tlv = &receivedCmd[5];
 
+            if (receivedCmd[4] < 4 || received_tlv[1] != receivedCmd[4] - 2 ||
+                received_tlv[3] != receivedCmd[4] - 4) goto malformed;
             if (received_tlv[0] != 0x7C) {
                 NRF_LOG_ERROR("Seos: Mutual auth failed: Invalid tag, expected 7C, got %02X", received_tlv[0]);
                 break;
@@ -522,31 +534,12 @@ static void nfc_tag_seos_state_handler(uint8_t *data, uint16_t szBytes) {
             uint8_t recvd_cmac_offset = 0;
 
             // Extract cryptogram and CMAC
-            uint8_t tlv_offset = 0;
-            while (tlv_offset + 2 <= received_tlv_len) {
-
+            uint16_t tlv_offset = 0;
+            while (tlv_offset < received_tlv_len) {
                 uint8_t tag_offset = tlv_offset;
-                uint8_t tag = received_tlv[tlv_offset++];
-
-                uint8_t length = received_tlv[tlv_offset++];
-                if ((length & 0x80) == 0x80) {
-                    // Multi-byte length
-                    length &= 0x7F;
-                    if (length != 1) {
-                        NRF_LOG_ERROR("Seos: TLV element too long");
-                        break;
-                    }
-
-                    // Grab that one extra byte
-                    length = received_tlv[tlv_offset++];
-                }
-
-                if (length > received_tlv_len - tlv_offset) {
-                    break;
-                }
-
-                uint8_t *value = &received_tlv[tlv_offset];
-
+                uint8_t tag, length, *value;
+                if (!seos_next_tlv(received_tlv, received_tlv_len, &tlv_offset,
+                                   &tag, &length, &value)) goto malformed;
                 if (tag == 0x85) {
                     cryptogram = value;
                     cryptogram_length = length;
@@ -556,7 +549,6 @@ static void nfc_tag_seos_state_handler(uint8_t *data, uint16_t szBytes) {
                     recvd_cmac_offset = tag_offset;
                 }
 
-                tlv_offset += length;
             }
 
             if (cryptogram != NULL && recvd_cmac != NULL) {
@@ -739,6 +731,11 @@ static void nfc_tag_seos_state_handler(uint8_t *data, uint16_t szBytes) {
         break;
     }
 
+    goto respond;
+malformed:
+    apdu_status[0] = 0x67;
+    apdu_status[1] = 0;
+respond:
     NRF_LOG_DEBUG("Seos: Responding with %d bytes, SW=%02X%02X.", m_tcl_session_state.m_resp_len, apdu_status[0], apdu_status[1]);
     NRF_LOG_HEXDUMP_DEBUG(m_tcl_session_state.m_resp_buf, m_tcl_session_state.m_resp_len);
 

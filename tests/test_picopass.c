@@ -118,6 +118,14 @@ int main(void) {
     assert(picopass_session_get_macs(macs, 4, true) == 4);
     assert(picopass_session_get_macs(macs, 4, false) == 0);
 
+    /* The unconfigured second key must fail closed and drop prior authorization. */
+    f.bytes[0] = 0x98; f.bytes[1] = 2; f.byte_count = 2;
+    assert(picopass_session_handle(&f, &r, &sof));
+    f.bytes[0] = 0x05; f.byte_count = 9;
+    assert(!picopass_session_handle(&f, &r, &sof) && r.len == 0);
+    f.bytes[0] = 0x0C; f.bytes[1] = 6; picopass_append_crc(f.bytes + 1, 1); f.byte_count = 4;
+    assert(picopass_session_handle(&f, &r, &sof) && r.bytes[0] == 0xFF);
+
     printf("ALL PICOPASS TESTS PASSED\n");
     return 0;
 }

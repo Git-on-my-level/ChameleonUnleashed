@@ -278,7 +278,7 @@ static data_frame_tx_t *cmd_processor_get_ble_pairing_enable(uint16_t cmd, uint1
 }
 
 static data_frame_tx_t *cmd_processor_set_ble_pairing_enable(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
-    if (length != 1 && data[0] > 1) {
+    if (length != 1 || data[0] > 1) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
     settings_set_ble_pairing_enable(data[0]);
@@ -1343,16 +1343,30 @@ static bool get_active_em410x_type(tag_specific_type_t *tag_type_out, uint16_t *
     return false;
 }
 
+static data_frame_tx_t *set_lf_emu_id(uint16_t cmd, tag_specific_type_t type, const uint8_t *data, uint16_t length) {
+    tag_data_buffer_t *buffer = get_buffer_by_tag_type(type);
+    uint8_t previous[LF_PYRAMID_TAG_ID_SIZE];  // Largest LF ID, shared with ioProx.
+    if (!buffer || length > buffer->length || length > sizeof(previous)) {
+        return data_frame_make(cmd, STATUS_MEM_ERR, 0, NULL);
+    }
+
+    // The LF loader keeps the old PWM sequence if codec allocation fails.
+    memcpy(previous, buffer->buffer, length);
+    memcpy(buffer->buffer, data, length);
+    if (!tag_emulation_load_by_buffer(type, false)) {
+        memcpy(buffer->buffer, previous, length);
+        return data_frame_make(cmd, STATUS_MEM_ERR, 0, NULL);
+    }
+    return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
+}
+
 static data_frame_tx_t *cmd_processor_em410x_set_emu_id(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
     tag_specific_type_t tag_type;
     uint16_t id_size;
     if (!get_active_em410x_type(&tag_type, &id_size) || length != id_size) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
-    tag_data_buffer_t *buffer = get_buffer_by_tag_type(tag_type);
-    memcpy(buffer->buffer, data, id_size);
-    tag_emulation_load_by_buffer(tag_type, false);
-    return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
+    return set_lf_emu_id(cmd, tag_type, data, length);
 }
 
 static data_frame_tx_t *cmd_processor_em410x_get_emu_id(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
@@ -1373,10 +1387,7 @@ static data_frame_tx_t *cmd_processor_hidprox_set_emu_id(uint16_t cmd, uint16_t 
     if (length != LF_HIDPROX_TAG_ID_SIZE) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
-    tag_data_buffer_t *buffer = get_buffer_by_tag_type(TAG_TYPE_HID_PROX);
-    memcpy(buffer->buffer, data, LF_HIDPROX_TAG_ID_SIZE);
-    tag_emulation_load_by_buffer(TAG_TYPE_HID_PROX, false);
-    return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
+    return set_lf_emu_id(cmd, TAG_TYPE_HID_PROX, data, length);
 }
 
 static data_frame_tx_t *cmd_processor_hidprox_get_emu_id(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
@@ -1393,20 +1404,14 @@ static data_frame_tx_t *cmd_processor_ioprox_set_emu_id(uint16_t cmd, uint16_t s
     if (length != LF_IOPROX_TAG_ID_SIZE) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
-    tag_data_buffer_t *buffer = get_buffer_by_tag_type(TAG_TYPE_IOPROX);
-    memcpy(buffer->buffer, data, LF_IOPROX_TAG_ID_SIZE);
-    tag_emulation_load_by_buffer(TAG_TYPE_IOPROX, false);
-    return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
+    return set_lf_emu_id(cmd, TAG_TYPE_IOPROX, data, length);
 }
 
 static data_frame_tx_t *cmd_processor_idteck_set_emu_id(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
     if (length != LF_IDTECK_TAG_ID_SIZE) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
-    tag_data_buffer_t *buffer = get_buffer_by_tag_type(TAG_TYPE_IDTECK);
-    memcpy(buffer->buffer, data, LF_IDTECK_TAG_ID_SIZE);
-    tag_emulation_load_by_buffer(TAG_TYPE_IDTECK, false);
-    return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
+    return set_lf_emu_id(cmd, TAG_TYPE_IDTECK, data, length);
 }
 
 static data_frame_tx_t *cmd_processor_idteck_get_emu_id(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
@@ -1449,34 +1454,39 @@ static data_frame_tx_t *cmd_processor_seos_read_emu_data(uint16_t cmd, uint16_t 
 }
 
 static data_frame_tx_t *cmd_processor_seos_write_emu_data(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
-    if (length < 6) {
-        return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
+    // Validate the complete record before modifying any live fields.
+    const uint16_t limits[] = {NFC_TAG_SEOS_DATA_MAX, NFC_TAG_SEOS_OID_MAX,
+                               NFC_TAG_SEOS_DATA_TAG_MAX, NFC_TAG_SEOS_DIVERSIFIER_MAX};
+    size_t cursor = 0;
+    for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i) {
+        if (cursor >= length) return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
+        uint8_t size = data[cursor++];
+        if (size > limits[i] || size > length - cursor)
+            return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
+        cursor += size;
     }
+    if (length - cursor != 2) return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     tag_data_buffer_t *buffer = get_buffer_by_tag_type(TAG_TYPE_SEOS);
     nfc_tag_seos_information_t *info = (nfc_tag_seos_information_t *)buffer->buffer;
 
     uint16_t offset = 0;
 
     uint8_t len = data[offset++];
-    if (len > NFC_TAG_SEOS_DATA_MAX) return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     info->data_len = len;
     memcpy(info->data, data+offset, len);
     offset += len;
 
     len = data[offset++];
-    if (len > NFC_TAG_SEOS_OID_MAX) return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     info->oid_len = len;
     memcpy(info->oid, data+offset, len);
     offset += len;
 
     len = data[offset++];
-    if (len > NFC_TAG_SEOS_DATA_TAG_MAX) return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     info->data_tag_len = len;
     memcpy(info->data_tag, data+offset, len);
     offset += len;
 
     len = data[offset++];
-    if (len > NFC_TAG_SEOS_DIVERSIFIER_MAX) return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     info->diversifier_len = len;
     memcpy(info->diversifier, data+offset, len);
     offset += len;
@@ -1588,10 +1598,7 @@ static data_frame_tx_t *cmd_processor_viking_set_emu_id(uint16_t cmd, uint16_t s
     if (length != LF_VIKING_TAG_ID_SIZE) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
-    tag_data_buffer_t *buffer = get_buffer_by_tag_type(TAG_TYPE_VIKING);
-    memcpy(buffer->buffer, data, LF_VIKING_TAG_ID_SIZE);
-    tag_emulation_load_by_buffer(TAG_TYPE_VIKING, false);
-    return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
+    return set_lf_emu_id(cmd, TAG_TYPE_VIKING, data, length);
 }
 
 static data_frame_tx_t *cmd_processor_viking_get_emu_id(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
@@ -1608,10 +1615,7 @@ static data_frame_tx_t *cmd_processor_pac_set_emu_id(uint16_t cmd, uint16_t stat
     if (length != LF_PAC_TAG_ID_SIZE) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
-    tag_data_buffer_t *buffer = get_buffer_by_tag_type(TAG_TYPE_PAC);
-    memcpy(buffer->buffer, data, LF_PAC_TAG_ID_SIZE);
-    tag_emulation_load_by_buffer(TAG_TYPE_PAC, false);
-    return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
+    return set_lf_emu_id(cmd, TAG_TYPE_PAC, data, length);
 }
 
 static data_frame_tx_t *cmd_processor_pac_get_emu_id(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
@@ -1628,10 +1632,7 @@ static data_frame_tx_t *cmd_processor_jablotron_set_emu_id(uint16_t cmd, uint16_
     if (length != LF_JABLOTRON_TAG_ID_SIZE) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
-    tag_data_buffer_t *buffer = get_buffer_by_tag_type(TAG_TYPE_JABLOTRON);
-    memcpy(buffer->buffer, data, LF_JABLOTRON_TAG_ID_SIZE);
-    tag_emulation_load_by_buffer(TAG_TYPE_JABLOTRON, false);
-    return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
+    return set_lf_emu_id(cmd, TAG_TYPE_JABLOTRON, data, length);
 }
 
 static data_frame_tx_t *cmd_processor_jablotron_get_emu_id(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
@@ -1646,10 +1647,7 @@ static data_frame_tx_t *cmd_processor_jablotron_get_emu_id(uint16_t cmd, uint16_
 
 static data_frame_tx_t *cmd_processor_paradox_set_emu_id(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
     if (length != LF_PARADOX_TAG_ID_SIZE) return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
-    tag_data_buffer_t *buffer = get_buffer_by_tag_type(TAG_TYPE_PARADOX);
-    memcpy(buffer->buffer, data, LF_PARADOX_TAG_ID_SIZE);
-    tag_emulation_load_by_buffer(TAG_TYPE_PARADOX, false);
-    return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
+    return set_lf_emu_id(cmd, TAG_TYPE_PARADOX, data, length);
 }
 
 static data_frame_tx_t *cmd_processor_paradox_get_emu_id(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
@@ -1662,10 +1660,7 @@ static data_frame_tx_t *cmd_processor_paradox_get_emu_id(uint16_t cmd, uint16_t 
 
 static data_frame_tx_t *cmd_processor_indala_set_emu_id(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
     if (length != LF_INDALA_TAG_ID_SIZE) return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
-    tag_data_buffer_t *buffer = get_buffer_by_tag_type(TAG_TYPE_INDALA);
-    memcpy(buffer->buffer, data, LF_INDALA_TAG_ID_SIZE);
-    tag_emulation_load_by_buffer(TAG_TYPE_INDALA, false);
-    return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
+    return set_lf_emu_id(cmd, TAG_TYPE_INDALA, data, length);
 }
 
 static data_frame_tx_t *cmd_processor_indala_get_emu_id(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
@@ -1678,10 +1673,7 @@ static data_frame_tx_t *cmd_processor_indala_get_emu_id(uint16_t cmd, uint16_t s
 
 static data_frame_tx_t *cmd_processor_pyramid_set_emu_id(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
     if (length != LF_PYRAMID_TAG_ID_SIZE) return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
-    tag_data_buffer_t *buffer = get_buffer_by_tag_type(TAG_TYPE_FARPOINTE_PYRAMID);
-    memcpy(buffer->buffer, data, LF_PYRAMID_TAG_ID_SIZE);
-    tag_emulation_load_by_buffer(TAG_TYPE_FARPOINTE_PYRAMID, false);
-    return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
+    return set_lf_emu_id(cmd, TAG_TYPE_FARPOINTE_PYRAMID, data, length);
 }
 
 static data_frame_tx_t *cmd_processor_pyramid_get_emu_id(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
@@ -1914,6 +1906,11 @@ static data_frame_tx_t *cmd_processor_mf0_ntag_read_emu_page_data(uint16_t cmd, 
     int pages_count = data[1];
 
     if (pages_count == 0) return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
+
+    if (page_index >= nr_pages || pages_count > nr_pages - page_index) {
+        byte = nr_pages;
+        return data_frame_make(cmd, STATUS_PAR_ERR, 1, &byte);
+    }
 
     tag_data_buffer_t *buffer = get_buffer_by_tag_type(active_slot_tag_types.tag_hf);
     nfc_tag_mf0_ntag_information_t *info = (nfc_tag_mf0_ntag_information_t *)buffer->buffer;
@@ -2166,7 +2163,7 @@ static data_frame_tx_t *cmd_processor_mf1_get_gen1a_mode(uint16_t cmd, uint16_t 
 }
 
 static data_frame_tx_t *cmd_processor_mf1_set_gen1a_mode(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
-    if (length != 1 && data[0] > 1) {
+    if (length != 1 || data[0] > 1) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
     nfc_tag_mf1_set_gen1a_magic_mode(data[0]);
@@ -2179,7 +2176,7 @@ static data_frame_tx_t *cmd_processor_mf1_get_gen2_mode(uint16_t cmd, uint16_t s
 }
 
 static data_frame_tx_t *cmd_processor_mf1_set_gen2_mode(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
-    if (length != 1 && data[0] > 1) {
+    if (length != 1 || data[0] > 1) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
     nfc_tag_mf1_set_gen2_magic_mode(data[0]);
@@ -2192,7 +2189,7 @@ static data_frame_tx_t *cmd_processor_mf1_get_block_anti_coll_mode(uint16_t cmd,
 }
 
 static data_frame_tx_t *cmd_processor_mf1_set_block_anti_coll_mode(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
-    if (length != 1 && data[0] > 1) {
+    if (length != 1 || data[0] > 1) {
         return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
     }
     nfc_tag_mf1_set_use_mf1_coll_res(data[0]);

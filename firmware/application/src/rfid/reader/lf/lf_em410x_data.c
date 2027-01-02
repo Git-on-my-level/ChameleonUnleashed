@@ -45,8 +45,14 @@ static void uninit_em410x_hw(void) {
 
 bool em410x_read(uint8_t *data, uint32_t timeout_ms) {
     void **codecs = malloc(em410x_protocols_size * sizeof(void *));
+    if (!codecs) return false;
     for (size_t i = 0; i < em410x_protocols_size; i++) {
         codecs[i] = em410x_protocols[i]->alloc();
+        if (!codecs[i]) {
+            for (size_t j = 0; j < i; ++j) em410x_protocols[j]->free(codecs[j]);
+            free(codecs);
+            return false;
+        }
         em410x_protocols[i]->decoder.start(codecs[i], 0);
     }
 

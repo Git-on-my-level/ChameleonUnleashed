@@ -39,6 +39,7 @@ static void uninit_pac_hw(void) {
 
 bool pac_read(uint8_t *data, uint32_t timeout_ms) {
     void *codec = pac.alloc();
+    if (!codec) return false;
     pac.decoder.start(codec, 0);
 
     // Start carrier first, then wait for T55XX POR (~5ms) before
